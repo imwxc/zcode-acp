@@ -7,6 +7,9 @@
  * replace the provisional seed, manual renames (titleUserSetBy) win over
  * generated pushes, custom pushes are adopted AND pinned, and non-adoptable
  * sources are ignored.
+ *
+ * The listener's turn-end handling is covered here too: every ended turn
+ * reaches tasks-index as the App's status.
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -21,6 +24,7 @@ vi.mock("../src/tasks-index.js", () => ({
   updateSessionTitle: vi.fn(async () => true),
   renameSessionTask: vi.fn(async () => true),
   isTitleOverridden: vi.fn(async () => false),
+  touchSessionTask: vi.fn(async () => true),
 }));
 
 beforeEach(() => {
@@ -268,5 +272,43 @@ describe("SessionTitleListener", () => {
     expect(server.titleUserSetBy.has("acp_1")).toBe(true);
     expect(server.notifies).toHaveLength(0);
     expect(isTitleOverridden).toHaveBeenCalledWith("zcode_1");
+  });
+});
+
+describe("SessionTitleListener — turn ends", () => {
+  function turnEvent(
+    type: ZcodeEvent["type"],
+    payload: Record<string, unknown>,
+    zcodeSid = "zcode_1",
+  ): ZcodeEvent {
+    return { sessionId: zcodeSid, seq: 1, type, payload };
+  }
+
+  it("records every ended turn in the App's status vocabulary", async () => {
+    const { touchSessionTask } = await import("../src/tasks-index.js");
+    vi.mocked(touchSessionTask).mockClear();
+    const server = makeServer("zcode_1", "acp_1");
+    const l = new SessionTitleListener(server as unknown as ZcodeAcpServer, "zcode_1");
+
+    // resultType enum as verified against the 4.2.0 bundle; absent on an
+    // older backend's plain success.
+    l.handleEvent(turnEvent("turn.completed", { resultType: "success" }));
+    l.handleEvent(turnEvent("turn.completed", { resultType: "cancelled" }));
+    l.handleEvent(turnEvent("turn.completed", { resultType: "error_max_turns" }));
+    l.handleEvent(turnEvent("turn.completed", {}));
+    l.handleEvent(turnEvent("turn.failed", { message: "boom" }));
+    l.handleEvent(turnEvent("turn.started", {}));
+    l.handleEvent(titleEvent({ source: "generated", title: "still a title push" }));
+    // Each turn-end event lands through the listener's resolved tasks-index.
+    const calls = vi.mocked(touchSessionTask).mock.calls;
+    await vi.waitFor(() => expect(calls).toHaveLength(5));
+
+    expect(calls).toEqual([
+      ["zcode_1", "completed"],
+      ["zcode_1", "interrupted"],
+      ["zcode_1", "error"],
+      ["zcode_1", "completed"],
+      ["zcode_1", "error"],
+    ]);
   });
 });

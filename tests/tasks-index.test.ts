@@ -466,6 +466,21 @@ function makeStatement(sql: string) {
       },
     };
   }
+  // >= 4.x identity / mirror statements: upsertSessionTask's admitRow, the
+  // cli_title mirror of updateSessionTitle, touchSessionTask. Accepted as
+  // no-ops here — what they do IS SQL on columns this fake's row shape does
+  // not carry, and it runs against the real schema in
+  // tasks-index-app-list.test.ts.
+  if (/^SELECT p\.project_id AS project_id FROM projects/i.test(sql)) {
+    return { all: () => [] };
+  }
+  if (
+    /^UPDATE tasks SET (host_id = \?|cli_title=\?|updated_at=\?, task_status=\?|cli_updated_at=)/i.test(
+      sql,
+    )
+  ) {
+    return { run: () => ({ changes: 0 }) };
+  }
   throw new Error(`unexpected SQL in tasks-index test fake: ${sql}`);
 }
 

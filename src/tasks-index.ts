@@ -22,7 +22,7 @@ import path from "node:path";
 
 import { readCredentialConfig } from "./config/bridge-accounts.js";
 import { DEFAULT_MODEL_ID } from "./config/options.js";
-import { warn, zcodeHomeDir, ZCODE_CREDS_PATH } from "./utils.js";
+import { log, warn, zcodeHomeDir, ZCODE_CREDS_PATH } from "./utils.js";
 
 // Precise DatabaseSync constructor type from @types/node, captured without a
 // runtime import (type position only). node:sqlite's API is prepared-statement
@@ -110,6 +110,75 @@ async function withSqliteRetry<T>(
   }
   // Unreachable — the loop either returns or throws — but satisfies TS.
   throw new Error("withSqliteRetry: exhausted retries without resolution");
+}
+
+/** The App's id for the host every session this bridge creates lives on. */
+const LOCAL_HOST_ID = "local";
+
+/**
+ * `handoff_pending` bit the App's own `initializeLegacyTaskIdentity` sets on
+ * every row it gives an identity; mirrored so an admitted row is
+ * indistinguishable from one the App completed itself.
+ */
+const IDENTITY_ADMITTED_BIT = 8;
+
+/**
+ * Run `work`, which touches the >= 4.x identity / `cli_*` mirror columns. A
+ * pre-4.x index has none of them and lists by workspace_key alone, so "no such
+ * column/table" is the expected miss there — quiet, not a warn.
+ */
+function onApp4Schema(work: () => void): void {
+  try {
+    work();
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    if (!/no such (column|table)/i.test(msg)) throw e;
+    log(`tasks-index: pre-4.x index, identity/mirror write skipped (${msg})`);
+  }
+}
+
+/**
+ * Give a row this bridge just inserted the identity the App's session list
+ * keys on.
+ *
+ * The App (>= 4.x) lists a project's sessions with `cli_created_at IS NOT NULL`
+ * and reads their title and time from the `cli_*` mirror columns — neither of
+ * which the INSERT writes, so the row stays invisible. The App does complete
+ * such rows itself (`initializeLegacyTaskIdentity`), but only at startup,
+ * which is why a bridge session used to appear only after an App relaunch.
+ *
+ * This is that migration's statement verbatim, with its `uniqueRootProject`
+ * lookup: a workspace that is not exactly one live project's root keeps
+ * project_id NULL until the App binds that folder as a project. The
+ * `host_id IS NULL` guard leaves rows the App owns untouched.
+ */
+function admitRow(
+  con: InstanceType<DatabaseSyncCtor>,
+  workspacePath: string,
+  taskId: string,
+): void {
+  const owners = con
+    .prepare(
+      "SELECT p.project_id AS project_id FROM projects p JOIN project_roots r USING(project_id) " +
+        "WHERE p.host_id = ? AND p.deleted = 0 AND r.root_path = ? LIMIT 2",
+    )
+    .all(LOCAL_HOST_ID, workspacePath) as Array<{ project_id: string }>;
+  const projectId = owners.length === 1 ? owners[0].project_id : null;
+  con
+    .prepare(
+      "UPDATE tasks SET host_id = ?, root_path = workspace_path, project_id = ?, " +
+        "cli_title = title, " +
+        "cli_title_source = CASE WHEN title_overridden = 1 THEN 'custom' ELSE 'default' END, " +
+        "cli_created_at = created_at, cli_updated_at = updated_at, " +
+        "cli_last_outcome = CASE WHEN task_status = 'error' THEN 'error' " +
+        "WHEN task_status = 'interrupted' THEN 'interrupted' " +
+        "WHEN task_status = 'completed' THEN 'completed' ELSE NULL END, " +
+        "cli_deleted = 0, " +
+        "handoff_pending = handoff_pending | ? | CASE WHEN deleted = 1 THEN 1 ELSE 0 END | " +
+        "CASE WHEN title_overridden = 1 THEN 2 ELSE 0 END " +
+        "WHERE workspace_key = ? AND task_id = ? AND host_id IS NULL",
+    )
+    .run(LOCAL_HOST_ID, projectId, IDENTITY_ADMITTED_BIT, workspacePath, taskId);
 }
 
 /**
@@ -210,6 +279,9 @@ export async function upsertSessionTask(opts: {
           metaJson,
           opts.title,
         );
+      // INSERT OR IGNORE left an App-owned row alone, and admitRow's
+      // host_id guard skips it again — retry-safe on SQLITE_BUSY.
+      onApp4Schema(() => admitRow(con, opts.workspaceKey, opts.taskId));
       return true;
     });
     return result ?? false;
@@ -328,11 +400,75 @@ export async function updateSessionTitle(
             "WHERE task_id=? AND title_overridden=0",
         )
         .run(trimmed, Date.now(), search, metaJson, taskId);
+      // The App's list shows cli_title (the title column only once the user
+      // renamed), so the mirror must move with the title or the row keeps the
+      // stale one.
+      onApp4Schema(() => {
+        con
+          .prepare(
+            "UPDATE tasks SET cli_title=? WHERE task_id=? AND title_overridden=0 AND deleted=0",
+          )
+          .run(trimmed, taskId);
+      });
       return true;
     });
     return result ?? false;
   } catch (e) {
     warn(`tasks-index title update skipped: ${e instanceof Error ? e.message : String(e)}`);
+    return false;
+  }
+}
+
+/** How a finished backend turn lands in the App's `task_status` / `cli_last_outcome`. */
+export type TaskOutcome = "completed" | "interrupted" | "error";
+
+/**
+ * Mark a session active-now after one of its turns ended. The App's list
+ * orders rows by cli_updated_at and shows their status and time from meta_json,
+ * so a turn run through this bridge must move all of them or the row freezes
+ * at whatever its first turn left. `interrupted` deliberately stays out of
+ * meta_json: its status enum is running/completed/error, and the App itself
+ * records an interrupted turn in the columns only.
+ *
+ * No-op for a session with no row or a deleted one. An unparsable meta_json
+ * keeps its stored bytes — the columns still move.
+ */
+export async function touchSessionTask(taskId: string, outcome: TaskOutcome): Promise<boolean> {
+  if (!existsSync(TASKS_INDEX_PATH)) return false;
+  const nowMs = Date.now();
+  try {
+    const result = await withSqliteRetry((con) => {
+      const row = con
+        .prepare("SELECT deleted, meta_json FROM tasks WHERE task_id=?")
+        .get(taskId) as { deleted: number; meta_json: string } | undefined;
+      if (!row || row.deleted === 1) return false;
+      let metaJson: string;
+      try {
+        const meta = JSON.parse(row.meta_json ?? "{}") as Record<string, unknown>;
+        meta["updatedAt"] = nowMs;
+        if (outcome !== "interrupted") meta["status"] = outcome;
+        metaJson = JSON.stringify(meta);
+      } catch {
+        metaJson = row.meta_json ?? "{}";
+      }
+      con
+        .prepare(
+          "UPDATE tasks SET updated_at=?, task_status=?, meta_json=? WHERE task_id=? AND deleted=0",
+        )
+        .run(nowMs, outcome, metaJson, taskId);
+      onApp4Schema(() => {
+        con
+          .prepare(
+            "UPDATE tasks SET cli_updated_at=max(coalesce(cli_updated_at,0),?), cli_last_outcome=? " +
+              "WHERE task_id=? AND deleted=0",
+          )
+          .run(nowMs, outcome, taskId);
+      });
+      return true;
+    });
+    return result ?? false;
+  } catch (e) {
+    warn(`tasks-index touch skipped: ${e instanceof Error ? e.message : String(e)}`);
     return false;
   }
 }
