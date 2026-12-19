@@ -28,14 +28,6 @@ import { startHub, type HubHandle } from "../src/remote/hub-server.js";
 import { createSettingsHandler } from "../src/remote/settings-endpoint.js";
 import { ZcodeAcpServer } from "../src/server.js";
 
-// The real module writes the App's tasks-index.sqlite — mocked for the same
-// reason as workflow-enable.test.ts: the create path must stay cheap and
-// side-effect-free in tests.
-vi.mock("../src/tasks-index.js", () => ({
-  upsertSessionTask: async () => true,
-  updateSessionTitle: async () => true,
-}));
-
 const TOKEN = "test-workflow-settings-token";
 
 const GATE_ON = Promise.resolve({

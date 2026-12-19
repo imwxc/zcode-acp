@@ -24,6 +24,7 @@
 
 import * as acp from "@agentclientprotocol/sdk/unstable";
 
+import { noteCreatedSession, type MaterializationSnapshot } from "../app-session-mirror.js";
 import type { ZcodeBackend } from "../backend/client.js";
 import { toWireMcpServers } from "../config/client-mcp-servers.js";
 import { emitInitialUsage, readContextUsed } from "../config/model-cache.js";
@@ -121,6 +122,11 @@ export async function fork(server: ZcodeAcpServer, params: ExtensionParams): Pro
       mcpServers,
       result.snapshot,
     );
+    // A fork is a new conversation of its own in the App's list: seed its row
+    // from the fork answer and follow its fact stream like a created session.
+    void noteCreatedSession(server, result.forkedSessionId, result.forkedSessionId, {
+      snapshot: (result.snapshot ?? {}) as MaterializationSnapshot,
+    });
     await server.ensureBackgroundListener(result.forkedSessionId);
   }
   log(`session/fork → ${result.forkedSessionId ?? "?"}`);

@@ -1,1162 +1,619 @@
 /**
- * Regression tests for tasks-index session sync.
+ * Regression tests for tasks-index session sync, run against the real
+ * `node:sqlite` on the App's 4.2.0 schema.
  *
  * History: tasks-index originally mirrored the Python sqlite3 API
- * (con.run(sql, ...params) / con.get(sql, ...params)), but Node's
- * node:sqlite DatabaseSync has NO run/get methods — only prepare(sql) returns a
+ * (con.run(sql, ...params) / con.get(sql, ...params)), but Node's node:sqlite
+ * DatabaseSync has NO run/get methods — only prepare(sql) returns a
  * StatementSync with .run(...)/.get(...). The wrong API threw TypeError, which
  * the try/catch swallowed to `false` and the quiet-by-default log() hid, so
- * session sync silently no-op'd for every ACP session. These tests lock the
- * correct prepared-statement call shape and the row-level semantics
- * (INSERT OR IGNORE, title_overridden respect, 80-char truncation).
+ * session sync silently no-op'd for every ACP session.
  *
- * CI stability: node:sqlite is experimental on Node 22.x (may require
- * --experimental-sqlite, absent on stock ubuntu CI). Rather than depend on the
- * real module or real ~/.zcode/ files, we inject an in-memory DatabaseSync that
- * implements the exact subset of SQL the production code issues. This mirrors
- * the quota.test.ts pattern of mocking environment dependencies for CI.
+ * The previous version of this file injected a hand-written fake keyed on the
+ * production SQL text and re-implemented each statement inside the fake — it
+ * asserted its own translation, not the SQL (NULL/coalesce/max/PK semantics).
+ * The production statements now run for real: the only thing mocked is the
+ * DatabaseSync constructor, so SQLITE_BUSY contention can be simulated at
+ * open time the way the App's Electron host produces it.
  */
 
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { mkdirSync, rmSync } from "node:fs";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import path from "node:path";
 
-// Row shape stored by the in-memory fake. Mirrors the columns the production
-// code writes; defaults match the real `tasks` table DDL.
-interface FakeRow {
-  workspace_key: string;
-  workspace_path: string;
-  workspace_identity: string | null;
-  task_id: string;
-  title: string;
-  task_status: string;
-  provider: string;
-  mode: string;
-  model: string;
-  created_at: number;
-  updated_at: number;
-  unread_at: number | null;
-  pinned: number;
-  archived: number;
-  deleted: number;
-  title_overridden: number;
-  meta_json: string;
-  searchable_text: string;
-}
-
-/** A single shared in-memory `tasks` table, keyed by PK (workspace_key, task_id). */
-let rows: Map<string, FakeRow>;
-
-/**
- * How many times the next `new DatabaseSync(...)` calls should throw a busy
- * error before letting the write through. Set by tests; the fake decrements on
- * each instantiation. Mirrors SQLITE_BUSY contention with the App.
- */
-let busyTimes: number;
-
-/** Build the StatementSync-shaped object returned by DatabaseSync.prepare(). */
-function makeStatement(sql: string) {
-  // INSERT OR IGNORE INTO tasks (...) VALUES (..., 'build', ..., NULL, 0, 0, 0, 0, ?, ?)
-  // The production SQL embeds literal 'build' for mode and NULL for unread_at
-  // plus 0 for pinned/archived/deleted/title_overridden. We bind the remaining
-  // placeholders positionally in the exact order tasks-index.ts emits them.
-  if (/^INSERT OR IGNORE/i.test(sql) && !sql.includes("'completed'")) {
-    return {
-      // prettier-ignore
-      run(...params: unknown[]) {
-        // Bound positional order (see tasks-index upsertSessionTask):
-        // 0 workspaceKey, 1 workspaceKey(path), 2 taskId, 3 title, 4 status,
-        // 5 providerId, 6 model, 7 nowMs(created), 8 nowMs(updated),
-        // 9 metaJson, 10 title(searchable_text)
-        const [
-          workspaceKey,
-          _path,
-          taskId,
-          title,
-          status,
-          providerId,
-          model,
-          nowMs,
-          _nowMs2,
-          metaJson,
-          searchable,
-        ] = params as [string, string, string, string, string, string, string, number, number, string, string];
-        const pk = `${workspaceKey}\u0000${taskId}`;
-        if (rows.has(pk)) return { changes: 0 }; // OR IGNORE — PK exists, skip.
-        rows.set(pk, {
-          workspace_key: workspaceKey,
-          workspace_path: workspaceKey,
-          workspace_identity: null,
-          task_id: taskId,
-          title,
-          task_status: status,
-          provider: providerId,
-          mode: "build", // literal in SQL
-          model,
-          created_at: nowMs,
-          updated_at: nowMs,
-          unread_at: null, // literal NULL in SQL
-          pinned: 0,
-          archived: 0,
-          deleted: 0,
-          title_overridden: 0, // literal 0 in SQL
-          meta_json: metaJson,
-          searchable_text: searchable,
-        });
-        return { changes: 1 };
-      },
-    };
-  }
-  // INSERT OR IGNORE for the softDeleteTask tombstone: status 'completed' and
-  // deleted=1 are literals, so only 10 placeholders bind.
-  if (/^INSERT OR IGNORE/i.test(sql)) {
-    return {
-      // prettier-ignore
-      run(...params: unknown[]) {
-        // 0 workspacePath, 1 workspacePath(key), 2 taskId, 3 title,
-        // 4 providerId, 5 model, 6 nowMs(created), 7 nowMs(updated),
-        // 8 metaJson, 9 title(searchable_text)
-        const [
-          workspacePath,
-          _key,
-          taskId,
-          title,
-          providerId,
-          model,
-          nowMs,
-          _nowMs2,
-          metaJson,
-          searchable,
-        ] = params as [string, string, string, string, string, string, number, number, string, string];
-        const pk = `${workspacePath}\u0000${taskId}`;
-        if (rows.has(pk)) return { changes: 0 }; // OR IGNORE — existing row wins.
-        rows.set(pk, {
-          workspace_key: workspacePath,
-          workspace_path: workspacePath,
-          workspace_identity: null,
-          task_id: taskId,
-          title,
-          task_status: "completed", // literal in SQL
-          provider: providerId,
-          mode: "build", // literal in SQL
-          model,
-          created_at: nowMs,
-          updated_at: nowMs,
-          unread_at: null, // literal NULL in SQL
-          pinned: 0,
-          archived: 0,
-          deleted: 1, // literal in SQL — the row is born tombstoned
-          title_overridden: 0, // literal 0 in SQL
-          meta_json: metaJson,
-          searchable_text: searchable,
-        });
-        return { changes: 1 };
-      },
-    };
-  }
-  // SELECT 1 FROM tasks WHERE task_id=? (softDeleteTask existence probe)
-  if (/^SELECT 1 FROM tasks/i.test(sql)) {
-    return {
-      get(taskId: string) {
-        for (const r of rows.values()) {
-          if (r.task_id === taskId) return { "1": 1 } as const;
-        }
-        return undefined;
-      },
-    };
-  }
-  // SELECT deleted, meta_json FROM tasks WHERE task_id=? (renameSessionTask)
-  if (/^SELECT deleted, meta_json/i.test(sql)) {
-    return {
-      get(taskId: string) {
-        for (const r of rows.values()) {
-          if (r.task_id === taskId) {
-            return { deleted: r.deleted, meta_json: r.meta_json } as const;
-          }
-        }
-        return undefined;
-      },
-    };
-  }
-  // SELECT deleted, title, title_overridden FROM tasks WHERE task_id=?
-  // (readTaskTitle — adoptStoredTitle's durable pin consult)
-  if (/^SELECT deleted, title, title_overridden/i.test(sql)) {
-    return {
-      get(taskId: string) {
-        for (const r of rows.values()) {
-          if (r.task_id === taskId) {
-            return {
-              deleted: r.deleted,
-              title: r.title,
-              title_overridden: r.title_overridden,
-            } as const;
-          }
-        }
-        return undefined;
-      },
-    };
-  }
-  // SELECT deleted, title_overridden, meta_json FROM tasks WHERE task_id=?
-  // (updateSessionTitle)
-  if (/^SELECT deleted, title_overridden/i.test(sql)) {
-    return {
-      get(taskId: string) {
-        for (const r of rows.values()) {
-          if (r.task_id === taskId) {
-            return {
-              deleted: r.deleted,
-              title_overridden: r.title_overridden,
-              meta_json: r.meta_json,
-            } as const;
-          }
-        }
-        return undefined;
-      },
-    };
-  }
-  // SELECT deleted FROM tasks WHERE task_id=? (isTaskDeleted)
-  if (/^SELECT deleted FROM tasks/i.test(sql)) {
-    return {
-      get(taskId: string) {
-        for (const r of rows.values()) {
-          if (r.task_id === taskId) return { deleted: r.deleted } as const;
-        }
-        return undefined;
-      },
-    };
-  }
-  // SELECT task_id AS id, title AS t FROM tasks WHERE title_overridden=1 AND
-  // deleted=0 (overriddenTaskTitles — MUST precede the shorter prefix below)
-  if (/^SELECT task_id AS id, title AS t FROM tasks/i.test(sql)) {
-    return {
-      all() {
-        const out: Array<{ id: string; t: string }> = [];
-        for (const r of rows.values()) {
-          if (r.title_overridden === 1 && r.deleted === 0 && r.title) {
-            out.push({ id: r.task_id, t: r.title });
-          }
-        }
-        return out;
-      },
-    };
-  }
-  // SELECT task_id AS id FROM tasks WHERE workspace_path=? AND deleted=1 AND
-  // archived=0 (reviveTombstonesOnActivity pre-pass — the probe candidate set)
-  if (
-    /^SELECT task_id AS id FROM tasks WHERE workspace_path=\? AND deleted=1 AND archived=0$/i.test(
-      sql,
-    )
-  ) {
-    return {
-      all(workspacePath: string) {
-        const out: Array<{ id: string }> = [];
-        for (const r of rows.values()) {
-          if (r.workspace_path === workspacePath && r.deleted === 1 && r.archived === 0) {
-            out.push({ id: r.task_id });
-          }
-        }
-        return out;
-      },
-    };
-  }
-  // SELECT task_id AS id FROM tasks WHERE workspace_path=? (workspaceTaskIds —
-  // the project hard-delete id list, no flag filter)
-  if (/^SELECT task_id AS id FROM tasks WHERE workspace_path=\?$/i.test(sql)) {
-    return {
-      all(workspacePath: string) {
-        const out: Array<{ id: string }> = [];
-        for (const r of rows.values()) {
-          if (r.workspace_path === workspacePath) out.push({ id: r.task_id });
-        }
-        return out;
-      },
-    };
-  }
-  // SELECT task_id AS id FROM tasks WHERE deleted=1 OR archived=1
-  // (hiddenTaskIds)
-  if (/^SELECT task_id AS id/i.test(sql)) {
-    return {
-      all() {
-        const out: Array<{ id: string }> = [];
-        for (const r of rows.values()) {
-          if (r.deleted === 1 || r.archived === 1) out.push({ id: r.task_id });
-        }
-        return out;
-      },
-    };
-  }
-  // UPDATE tasks SET deleted=1, updated_at=? WHERE task_id=? AND deleted=0
-  if (/^UPDATE tasks SET deleted=1.*WHERE task_id/i.test(sql)) {
-    return {
-      run(updatedAt: number, taskId: string) {
-        let changes = 0;
-        for (const r of rows.values()) {
-          if (r.task_id === taskId && r.deleted === 0) {
-            r.deleted = 1;
-            r.updated_at = updatedAt;
-            changes++;
-          }
-        }
-        return { changes };
-      },
-    };
-  }
-  // UPDATE tasks SET deleted=1, updated_at=? WHERE workspace_path=? AND deleted=0
-  if (/^UPDATE tasks SET deleted=1.*WHERE workspace_path/i.test(sql)) {
-    return {
-      run(updatedAt: number, workspacePath: string) {
-        let changes = 0;
-        for (const r of rows.values()) {
-          if (r.workspace_path === workspacePath && r.deleted === 0) {
-            r.deleted = 1;
-            r.updated_at = updatedAt;
-            changes++;
-          }
-        }
-        return { changes };
-      },
-    };
-  }
-  // SELECT COUNT(*) AS n FROM tasks WHERE workspace_path=? AND deleted=0 AND
-  // archived=0 (reviveTombstonesOnActivity invisibility probe)
-  if (/^SELECT COUNT\(\*\) AS n FROM tasks/i.test(sql)) {
-    return {
-      get(workspacePath: string) {
-        let n = 0;
-        for (const r of rows.values()) {
-          if (r.workspace_path === workspacePath && r.deleted === 0 && r.archived === 0) n++;
-        }
-        return { n } as const;
-      },
-    };
-  }
-  // UPDATE tasks SET deleted=0, updated_at=? WHERE workspace_path=? AND
-  // deleted=1 AND archived=0 (reviveTombstonesOnActivity workspace flip)
-  if (/^UPDATE tasks SET deleted=0.*WHERE workspace_path/i.test(sql)) {
-    return {
-      run(updatedAt: number, workspacePath: string) {
-        let changes = 0;
-        for (const r of rows.values()) {
-          if (r.workspace_path === workspacePath && r.deleted === 1 && r.archived === 0) {
-            r.deleted = 0;
-            r.updated_at = updatedAt;
-            changes++;
-          }
-        }
-        return { changes };
-      },
-    };
-  }
-  // UPDATE tasks SET deleted=0, updated_at=? WHERE task_id=? AND deleted=1 AND
-  // archived=0 (reviveTombstonesOnActivity task flip — retired rows stay put)
-  if (/^UPDATE tasks SET deleted=0.*WHERE task_id/i.test(sql)) {
-    return {
-      run(updatedAt: number, taskId: string) {
-        let changes = 0;
-        for (const r of rows.values()) {
-          if (r.task_id === taskId && r.deleted === 1 && r.archived === 0) {
-            r.deleted = 0;
-            r.updated_at = updatedAt;
-            changes++;
-          }
-        }
-        return { changes };
-      },
-    };
-  }
-  // UPDATE tasks SET title=?, title_overridden=1, updated_at=?, meta_json=?
-  // WHERE task_id=? (renameSessionTask — pins the manual rename)
-  if (/^UPDATE tasks SET title=\?, title_overridden=1/i.test(sql)) {
-    return {
-      run(title: string, updatedAt: number, metaJson: string, taskId: string) {
-        let changes = 0;
-        for (const r of rows.values()) {
-          if (r.task_id === taskId) {
-            r.title = title;
-            r.title_overridden = 1;
-            r.updated_at = updatedAt;
-            r.meta_json = metaJson;
-            changes++;
-          }
-        }
-        return { changes };
-      },
-    };
-  }
-  // UPDATE tasks SET title=?, updated_at=?, searchable_text=?, meta_json=?
-  // WHERE task_id=? AND title_overridden=0
-  if (/^UPDATE tasks SET title/i.test(sql)) {
-    return {
-      run(title: string, updatedAt: number, searchable: string, metaJson: string, taskId: string) {
-        let changes = 0;
-        for (const r of rows.values()) {
-          if (r.task_id === taskId && r.title_overridden === 0) {
-            r.title = title;
-            r.updated_at = updatedAt;
-            r.searchable_text = searchable;
-            r.meta_json = metaJson;
-            changes++;
-          }
-        }
-        return { changes };
-      },
-    };
-  }
-  // UPDATE tasks SET updated_at=?, searchable_text=? WHERE task_id=?
-  // (title_overridden=1 branch: keep the user's title everywhere, still
-  // refresh searchable_text)
-  if (/^UPDATE tasks SET updated_at=\?, searchable_text/i.test(sql)) {
-    return {
-      run(updatedAt: number, searchable: string, taskId: string) {
-        let changes = 0;
-        for (const r of rows.values()) {
-          if (r.task_id === taskId) {
-            r.updated_at = updatedAt;
-            r.searchable_text = searchable;
-            changes++;
-          }
-        }
-        return { changes };
-      },
-    };
-  }
-  // UPDATE tasks SET archived=1, updated_at=? WHERE task_id IN (…) AND
-  // deleted=1 (retireTasks — tombstones whose session bytes are gone)
-  if (/^UPDATE tasks SET archived=1, updated_at=\? WHERE task_id IN/i.test(sql)) {
-    return {
-      run(updatedAt: number, ...ids: string[]) {
-        let changes = 0;
-        const want = new Set(ids);
-        for (const r of rows.values()) {
-          if (want.has(r.task_id) && r.deleted === 1) {
-            r.archived = 1;
-            r.updated_at = updatedAt;
-            changes++;
-          }
-        }
-        return { changes };
-      },
-    };
-  }
-  // DELETE FROM tasks WHERE task_id IN (…) (deleteTaskRows — the hard-delete
-  // success path; bytes gone, row goes with them)
-  if (/^DELETE FROM tasks WHERE task_id IN/i.test(sql)) {
-    return {
-      run(...ids: string[]) {
-        let changes = 0;
-        const want = new Set(ids);
-        for (const key of [...rows.keys()]) {
-          const r = rows.get(key)!;
-          if (want.has(r.task_id)) {
-            rows.delete(key);
-            changes++;
-          }
-        }
-        return { changes };
-      },
-    };
-  }
-  // SELECT workspace_path AS p FROM tasks WHERE task_id=? (taskWorkspacePath —
-  // the hard-delete face's workspace attribution)
-  if (/^SELECT workspace_path AS p FROM tasks/i.test(sql)) {
-    return {
-      get(taskId: string) {
-        for (const r of rows.values()) {
-          if (r.task_id === taskId) return { p: r.workspace_path } as const;
-        }
-        return undefined;
-      },
-    };
-  }
-  // >= 4.x identity / mirror statements: upsertSessionTask's admitRow, the
-  // cli_title mirror of updateSessionTitle, touchSessionTask. Accepted as
-  // no-ops here — what they do IS SQL on columns this fake's row shape does
-  // not carry, and it runs against the real schema in
-  // tasks-index-app-list.test.ts.
-  if (/^SELECT p\.project_id AS project_id FROM projects/i.test(sql)) {
-    return { all: () => [] };
-  }
-  if (
-    /^UPDATE tasks SET (host_id = \?|cli_title=\?|updated_at=\?, task_status=\?|cli_updated_at=)/i.test(
-      sql,
-    )
-  ) {
-    return { run: () => ({ changes: 0 }) };
-  }
-  throw new Error(`unexpected SQL in tasks-index test fake: ${sql}`);
-}
-
-vi.mock("node:sqlite", () => {
-  class DatabaseSync {
-    constructor(_path: string, _options?: { timeout?: number }) {
-      // Simulate SQLITE_BUSY contention: the first `busyTimes` connections
-      // throw before a connection opens. Decremented here so retries recover.
-      if (busyTimes > 0) {
-        busyTimes--;
-        throw new TypeError("database is busy");
-      }
-    }
-    prepare(sql: string) {
-      return makeStatement(sql);
-    }
-    close() {
-      /* no-op */
-    }
-  }
-  return { DatabaseSync };
-});
-
-// Fake fs: pretend tasks-index.sqlite exists so the existsSync gate passes,
-// and return a minimal provider config so resolveProviderModel() resolves.
-vi.mock("node:fs", async () => {
-  const actual = await vi.importActual<typeof import("node:fs")>("node:fs");
-  return {
-    ...actual,
-    existsSync: () => true,
-    readFileSync: () =>
-      JSON.stringify({
-        provider: {
-          "builtin:bigmodel-coding-plan": { enabled: true, models: { "GLM-5.2": {} } },
-        },
-      }),
-  };
-});
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   deleteTaskRows,
   hiddenTaskIds,
+  isSelectableWorkspace,
   isTaskDeleted,
+  isTitleOverridden,
+  listKnownWorkspaces,
   overriddenTaskTitles,
   readTaskTitle,
+  recordCreatedSession,
   renameSessionTask,
   retireTasks,
   reviveTombstonesOnActivity,
   softDeleteTask,
   softDeleteWorkspaceTasks,
   taskWorkspacePath,
-  updateSessionTitle,
-  upsertSessionTask,
   workspaceTaskIds,
 } from "../src/tasks-index.js";
+import { ZCODE_CREDS_PATH, zcodeHomeDir } from "../src/utils.js";
 
-describe("tasks-index session sync", () => {
-  beforeEach(() => {
-    rows = new Map();
-    busyTimes = 0;
+// vite would try to resolve a static `node:sqlite` import as a file — the
+// require() escape answers the id with the REAL module; only the constructor
+// is wrapped so a test can make it throw SQLITE_BUSY before opening.
+const { DatabaseSync } = createRequire(import.meta.url)(
+  "node:sqlite",
+) as typeof import("node:sqlite");
+
+/** How many upcoming DatabaseSync constructions throw a busy error first. */
+let busyTimes = 0;
+
+vi.mock("node:sqlite", async () => {
+  const { createRequire } = await import("node:module");
+  const real = createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite");
+  class DatabaseSync extends real.DatabaseSync {
+    constructor(...args: ConstructorParameters<typeof real.DatabaseSync>) {
+      // SQLITE_BUSY can surface at open time when the App's Electron host
+      // holds the file; the production retry loop must back off and reopen.
+      if (busyTimes > 0) {
+        busyTimes--;
+        throw new Error("database is locked");
+      }
+      super(...args);
+    }
+  }
+  return { DatabaseSync };
+});
+
+// tasks-index.ts derives this same path next to config.json under the
+// hermetic HOME (tests/setup/hermetic-home.ts).
+const DB_PATH = path.join(path.dirname(ZCODE_CREDS_PATH), "tasks-index.sqlite");
+const T0 = 1_797_000_000_000;
+
+/** The App's 4.2.0 DDL: the columns these statements read and write. */
+const APP_4X_DDL = `
+CREATE TABLE hosts (
+ host_id TEXT PRIMARY KEY, kind TEXT NOT NULL, target_json TEXT, membership_id TEXT,
+ position INTEGER NOT NULL DEFAULT 0, last_connection_status TEXT, last_connection_error TEXT, last_opened_at INTEGER);
+CREATE TABLE projects (
+ project_id TEXT PRIMARY KEY, host_id TEXT NOT NULL REFERENCES hosts(host_id), name TEXT NOT NULL,
+ name_overridden INTEGER NOT NULL DEFAULT 0, position INTEGER NOT NULL, pinned INTEGER NOT NULL DEFAULT 0,
+ pinned_at INTEGER, deleted INTEGER NOT NULL DEFAULT 0, deleted_at INTEGER,
+ created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE UNIQUE INDEX idx_projects_host_name ON projects(host_id,name) WHERE deleted=0;
+CREATE TABLE project_roots (
+ project_id TEXT NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE,
+ root_path TEXT NOT NULL, position INTEGER NOT NULL, is_primary INTEGER NOT NULL DEFAULT 0,
+ PRIMARY KEY(project_id,root_path));
+CREATE TABLE tasks (
+        workspace_key TEXT NOT NULL,
+        workspace_path TEXT NOT NULL,
+        workspace_identity TEXT,
+        task_id TEXT NOT NULL,
+        title TEXT NOT NULL DEFAULT '',
+        task_status TEXT,
+        provider TEXT,
+        mode TEXT NOT NULL DEFAULT 'build',
+        model TEXT,
+        migration_source TEXT,
+        forked_from_task_id TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        unread_at INTEGER,
+        pinned INTEGER NOT NULL DEFAULT 0,
+        archived INTEGER NOT NULL DEFAULT 0,
+        deleted INTEGER NOT NULL DEFAULT 0,
+        title_overridden INTEGER NOT NULL DEFAULT 0,
+        meta_json TEXT NOT NULL DEFAULT '{}', searchable_text TEXT NOT NULL DEFAULT '', cron_automation_id TEXT, last_unread_at INTEGER NOT NULL DEFAULT 0, off_peak_task_id TEXT, host_id TEXT, root_path TEXT, project_id TEXT, execution_directories TEXT, sort_order INTEGER, cli_title TEXT, handoff_pending INTEGER NOT NULL DEFAULT 0, cli_title_source TEXT, cli_created_at INTEGER, cli_updated_at INTEGER, cli_last_outcome TEXT, cli_deleted INTEGER, worktree_root TEXT, unarchived_at INTEGER,
+        PRIMARY KEY (workspace_key, task_id)
+      );
+CREATE UNIQUE INDEX idx_tasks_host_task ON tasks(host_id,task_id);
+CREATE INDEX idx_tasks_project ON tasks(project_id,archived,cli_updated_at DESC) WHERE deleted=0;
+`;
+
+let db: InstanceType<typeof DatabaseSync>;
+
+function row(taskId: string): Record<string, unknown> {
+  return db.prepare("SELECT * FROM tasks WHERE task_id = ?").get(taskId) as Record<string, unknown>;
+}
+
+function rowCount(taskId: string): number {
+  return (db.prepare("SELECT COUNT(*) AS n FROM tasks WHERE task_id = ?").get(taskId) as {
+    n: number;
+  }).n;
+}
+
+/** Seed a session row through the production create path. */
+async function seedSession(taskId: string, workspacePath = "/ws", title = ""): Promise<void> {
+  await recordCreatedSession({
+    taskId,
+    workspacePath,
+    title,
+    createdAt: T0,
+    updatedAt: T0,
+    mode: "build",
+  });
+}
+
+beforeEach(() => {
+  busyTimes = 0;
+  mkdirSync(path.dirname(DB_PATH), { recursive: true });
+  db = new DatabaseSync(DB_PATH);
+  db.exec(APP_4X_DDL);
+});
+
+afterEach(() => {
+  db?.close();
+  rmSync(DB_PATH, { force: true });
+  vi.useRealTimers();
+});
+
+describe("tasks-index sqlite busy contention", () => {
+  it("retries on SQLITE_BUSY and writes once contention clears", async () => {
+    // Prime the module's cached DatabaseSync first: the loader's dynamic
+    // import resolves through a macrotask, which fake timers would strand.
+    await hiddenTaskIds();
+    // Two short backoffs (200ms, 400ms) let the App's transaction commit.
+    busyTimes = 2;
+    vi.useFakeTimers();
+    try {
+      const p = recordCreatedSession({
+        taskId: "sess_busy",
+        workspacePath: "/ws",
+        title: "after contention",
+        createdAt: T0,
+        updatedAt: T0,
+        mode: "build",
+      });
+      await vi.advanceTimersByTimeAsync(1000);
+      await expect(p).resolves.toBe(true);
+      expect(row("sess_busy")["title"]).toBe("after contention");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
-  describe("upsertSessionTask", () => {
-    it("inserts a row with correct meta and default flags", async () => {
-      const ok = await upsertSessionTask({
-        workspaceKey: "/ws",
-        taskId: "sess_1",
-        title: "first prompt",
-        traceId: "trace_1",
+  it("gives up and returns false when busy persists past retries", async () => {
+    // All 3 attempts hit busy → surface as a visible failure (warn), but
+    // never throw into session/create.
+    busyTimes = 99;
+    vi.useFakeTimers();
+    const warnSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    try {
+      const p = recordCreatedSession({
+        taskId: "sess_busy_forever",
+        workspacePath: "/ws",
+        title: "never lands",
+        createdAt: T0,
+        updatedAt: T0,
+        mode: "build",
       });
-      expect(ok).toBe(true);
-      expect(rows.size).toBe(1);
-      const r = rows.get("/ws\u0000sess_1")!;
-      expect(r.task_id).toBe("sess_1");
-      expect(r.title).toBe("first prompt");
-      expect(r.mode).toBe("build");
-      expect(r.title_overridden).toBe(0);
-      expect(r.pinned).toBe(0);
-      expect(r.unread_at).toBeNull();
-      // App stores model as the full providerKey/modelId path so its UI
-      // groups/filters bridge rows identically to App-created ones.
-      expect(r.model).toBe("builtin:bigmodel-coding-plan/GLM-5.2");
-      const meta = JSON.parse(r.meta_json);
-      expect(meta.taskId).toBe("sess_1");
-      expect(meta.traceId).toBe("trace_1");
-      expect(meta.mode).toBe("build");
-      expect(meta.provider).toBe("glm");
-      expect(meta.model).toBe("builtin:bigmodel-coding-plan/GLM-5.2");
-    });
-
-    it("defaults traceId to taskId when not provided", async () => {
-      await upsertSessionTask({
-        workspaceKey: "/ws",
-        taskId: "sess_2",
-        title: "",
-      });
-      const meta = JSON.parse(rows.get("/ws\u0000sess_2")!.meta_json);
-      expect(meta.traceId).toBe("sess_2");
-    });
-
-    it("is a no-op on the second insert (INSERT OR IGNORE)", async () => {
-      await upsertSessionTask({
-        workspaceKey: "/ws",
-        taskId: "sess_3",
-        title: "original",
-      });
-      // Simulate the App renaming + flagging override on the existing row.
-      const row = rows.get("/ws\u0000sess_3")!;
-      row.title = "app renamed";
-      row.title_overridden = 1;
-
-      const ok = await upsertSessionTask({
-        workspaceKey: "/ws",
-        taskId: "sess_3",
-        title: "should not clobber",
-      });
-      expect(ok).toBe(true);
-      expect(rows.size).toBe(1); // no new row
-      // The App-managed row must be untouched.
-      expect(rows.get("/ws\u0000sess_3")!.title).toBe("app renamed");
-      expect(rows.get("/ws\u0000sess_3")!.title_overridden).toBe(1);
-    });
-
-    it("retries on SQLITE_BUSY and writes once contention clears", async () => {
-      // The App's Electron host also writes to tasks-index.sqlite; a contended
-      // write surfaces as SQLITE_BUSY even with `timeout: 5000`. Two short
-      // backoffs must let the write through on the third attempt.
-      busyTimes = 2;
-      vi.useFakeTimers();
-      try {
-        const p = upsertSessionTask({
-          workspaceKey: "/ws",
-          taskId: "sess_busy",
-          title: "after contention",
-        });
-        // Advance through both backoffs (200ms, 400ms) plus connection retries.
-        await vi.advanceTimersByTimeAsync(1000);
-        const ok = await p;
-        expect(ok).toBe(true);
-        expect(rows.size).toBe(1);
-        expect(rows.get("/ws\u0000sess_busy")!.title).toBe("after contention");
-      } finally {
-        vi.useRealTimers();
-      }
-    });
-
-    it("gives up and returns false when busy persists past retries", async () => {
-      // All 3 attempts hit busy → surface as a visible failure (warn), but
-      // never throw into session/create.
-      busyTimes = 99;
-      vi.useFakeTimers();
-      const warnSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
-      try {
-        const p = upsertSessionTask({
-          workspaceKey: "/ws",
-          taskId: "sess_busy_forever",
-          title: "never lands",
-        });
-        await vi.advanceTimersByTimeAsync(2000);
-        const ok = await p;
-        expect(ok).toBe(false);
-        expect(rows.size).toBe(0);
-        // warn() writes to stderr — the skipped message must be visible so the
-        // failure is diagnosable (it was previously hidden behind ZCODE_ACP_DEBUG).
-        const out = warnSpy.mock.calls.map((c) => String(c[0])).join("");
-        expect(out).toMatch(/tasks-index sync skipped/i);
-      } finally {
-        warnSpy.mockRestore();
-        vi.useRealTimers();
-      }
-    });
+      await vi.advanceTimersByTimeAsync(2000);
+      await expect(p).resolves.toBe(false);
+      expect(rowCount("sess_busy_forever")).toBe(0);
+      // warn() writes to stderr — the skipped message must be visible so the
+      // failure is diagnosable (it was previously hidden behind ZCODE_ACP_DEBUG).
+      const out = warnSpy.mock.calls.map((c) => String(c[0])).join("");
+      expect(out).toMatch(/tasks-index sync skipped/i);
+    } finally {
+      warnSpy.mockRestore();
+      vi.useRealTimers();
+    }
   });
+});
 
-  describe("updateSessionTitle", () => {
-    it("updates title + searchable_text + meta_json when title_overridden=0", async () => {
-      await upsertSessionTask({
-        workspaceKey: "/ws",
-        taskId: "sess_4",
-        title: "",
-      });
-      const ok = await updateSessionTitle("sess_4", "new title");
-      expect(ok).toBe(true);
-      const r = rows.get("/ws\u0000sess_4")!;
-      expect(r.title).toBe("new title");
-      expect(r.searchable_text).toBe("new title");
-      expect(r.title_overridden).toBe(0);
-      // The App reads title from meta_json first — must be in sync.
-      expect(JSON.parse(r.meta_json).title).toBe("new title");
-    });
+describe("softDeleteTask", () => {
+  it("flips deleted=1 on an existing row and keeps its title/overrides", async () => {
+    await seedSession("sess_d1", "/ws", "real title");
+    db.prepare("UPDATE tasks SET title_overridden = 1 WHERE task_id = ?").run("sess_d1");
 
-    it("uses the full prompt text as searchable_text when provided", async () => {
-      await upsertSessionTask({
-        workspaceKey: "/ws",
-        taskId: "sess_search",
-        title: "",
-      });
-      const fullPrompt = "explain how the auth module works in detail please";
-      await updateSessionTitle("sess_search", fullPrompt.slice(0, 80), fullPrompt);
-      const r = rows.get("/ws\u0000sess_search")!;
-      // title truncated to 80, searchable_text keeps the full prompt
-      expect(r.title).toBe(fullPrompt.slice(0, 80));
-      expect(r.searchable_text).toBe(fullPrompt);
-    });
+    const ok = await softDeleteTask({ taskId: "sess_d1", workspacePath: "/ws" });
 
-    it("caps searchable_text at the App's 200k char limit", async () => {
-      await upsertSessionTask({
-        workspaceKey: "/ws",
-        taskId: "sess_cap",
-        title: "",
-      });
-      const huge = "a".repeat(250_000);
-      await updateSessionTitle("sess_cap", "t", huge);
-      expect(rows.get("/ws\u0000sess_cap")!.searchable_text.length).toBe(200_000);
-    });
-
-    it("truncates the title to 80 characters", async () => {
-      await upsertSessionTask({
-        workspaceKey: "/ws",
-        taskId: "sess_5",
-        title: "",
-      });
-      const long = "x".repeat(120);
-      await updateSessionTitle("sess_5", long);
-      const r = rows.get("/ws\u0000sess_5")!;
-      expect(r.title.length).toBe(80);
-      // Without explicit searchableText, title is used as fallback → also 80.
-      expect(r.searchable_text.length).toBe(80);
-    });
-
-    it("respects user title override but still refreshes searchable_text + meta_json", async () => {
-      await upsertSessionTask({
-        workspaceKey: "/ws",
-        taskId: "sess_6",
-        title: "",
-      });
-      const row = rows.get("/ws\u0000sess_6")!;
-      row.title = "user kept name";
-      row.title_overridden = 1;
-
-      const ok = await updateSessionTitle("sess_6", "auto title", "search body");
-      expect(ok).toBe(true);
-      const r = rows.get("/ws\u0000sess_6")!;
-      // User's title wins.
-      expect(r.title).toBe("user kept name");
-      // But searchable_text is still updated (not user-controlled).
-      expect(r.searchable_text).toBe("search body");
-      // meta_json is left untouched too — the App may read the title from
-      // either the column or meta_json.title, so writing the auto title into
-      // meta_json could visually revert the user's rename.
-      expect(JSON.parse(r.meta_json).title).not.toBe("auto title");
-    });
-
-    it("returns false when the session row does not exist", async () => {
-      const ok = await updateSessionTitle("never_created", "title");
-      expect(ok).toBe(false);
-      expect(rows.size).toBe(0);
-    });
-
-    it("returns false when the row is deleted — no title refresh on tombstones", async () => {
-      await upsertSessionTask({ workspaceKey: "/ws", taskId: "sess_del_t", title: "keep me" });
-      await softDeleteTask({ taskId: "sess_del_t", workspacePath: "/ws" });
-      const ok = await updateSessionTitle("sess_del_t", "late title");
-      expect(ok).toBe(false);
-      // The tombstoned row must stay byte-identical (upstream applyAgentPatch
-      // returns null on deleted rows for the same reason).
-      const r = rows.get("/ws\u0000sess_del_t")!;
-      expect(r.title).toBe("keep me");
-      expect(JSON.parse(r.meta_json).title).toBe("keep me");
-    });
-
-    it("regression: meta_json.title is updated so the App shows the new title", async () => {
-      // The ZCode App reads title from meta_json first, falling back to the
-      // title column only when meta_json is unparseable. At session/create the
-      // meta_json.title is "" (empty). Without patching meta_json on title
-      // update, the App keeps showing the empty title even though the column
-      // was updated.
-      await upsertSessionTask({
-        workspaceKey: "/ws",
-        taskId: "sess_meta",
-        title: "",
-      });
-      const before = JSON.parse(rows.get("/ws\u0000sess_meta")!.meta_json);
-      expect(before.title).toBe(""); // empty at create time
-
-      await updateSessionTitle("sess_meta", "fix the login bug");
-      const after = JSON.parse(rows.get("/ws\u0000sess_meta")!.meta_json);
-      // App reads this → must reflect the new title.
-      expect(after.title).toBe("fix the login bug");
-      // Other meta fields must survive the patch.
-      expect(after.taskId).toBe("sess_meta");
-      expect(after.mode).toBe("build");
-    });
-
-    it("retries on SQLITE_BUSY and updates the title once contention clears", async () => {
-      // Title updates also write to tasks-index.sqlite → equally exposed to
-      // SQLITE_BUSY contention with the App's Electron host. Goes through the
-      // same withSqliteRetry path as upsertSessionTask.
-      await upsertSessionTask({
-        workspaceKey: "/ws",
-        taskId: "sess_title_busy",
-        title: "",
-      });
-      busyTimes = 2;
-      vi.useFakeTimers();
-      try {
-        const p = updateSessionTitle("sess_title_busy", "after contention");
-        await vi.advanceTimersByTimeAsync(1000);
-        const ok = await p;
-        expect(ok).toBe(true);
-        expect(rows.get("/ws\u0000sess_title_busy")!.title).toBe("after contention");
-        // meta_json.title must also reflect the retry (App reads it first).
-        expect(JSON.parse(rows.get("/ws\u0000sess_title_busy")!.meta_json).title).toBe(
-          "after contention",
-        );
-      } finally {
-        vi.useRealTimers();
-      }
+    expect(ok).toBe(true);
+    expect(row("sess_d1")).toMatchObject({
+      deleted: 1,
+      title: "real title",
+      title_overridden: 1,
     });
   });
 
-  describe("softDeleteTask", () => {
-    it("flips deleted=1 on an existing row and keeps its title/overrides", async () => {
-      await upsertSessionTask({ workspaceKey: "/ws", taskId: "sess_d1", title: "real title" });
-      const row = rows.get("/ws\u0000sess_d1")!;
-      row.title_overridden = 1;
-
-      const ok = await softDeleteTask({ taskId: "sess_d1", workspacePath: "/ws" });
-      expect(ok).toBe(true);
-      expect(row.deleted).toBe(1);
-      expect(row.title).toBe("real title");
-      expect(row.title_overridden).toBe(1);
+  it("inserts a born-tombstoned row for a session that never had one", async () => {
+    const ok = await softDeleteTask({
+      taskId: "sess_legacy",
+      workspacePath: "/old/proj",
+      title: "legacy session",
     });
 
-    it("inserts a born-tombstoned row for a session that never had one", async () => {
-      const ok = await softDeleteTask({
-        taskId: "sess_legacy",
-        workspacePath: "/old/proj",
-        title: "legacy session",
-      });
-      expect(ok).toBe(true);
-      expect(rows.size).toBe(1);
-      const r = rows.get("/old/proj\u0000sess_legacy")!;
-      expect(r.deleted).toBe(1);
-      expect(r.title).toBe("legacy session");
-      expect(r.task_status).toBe("completed");
+    expect(ok).toBe(true);
+    expect(rowCount("sess_legacy")).toBe(1);
+    expect(row("sess_legacy")).toMatchObject({
+      deleted: 1,
+      title: "legacy session",
+      task_status: "completed",
       // The workspace attribution lets a later project delete sweep it up.
-      expect(r.workspace_path).toBe("/old/proj");
-    });
-
-    it("defaults the tombstone title when none is given", async () => {
-      await softDeleteTask({ taskId: "sess_notitle", workspacePath: "/ws" });
-      expect(rows.get("/ws\u0000sess_notitle")!.title).toBe("deleted session");
-    });
-
-    it("does not duplicate a row whose workspace_key spells differently", async () => {
-      // A desktop-created row may key the workspace differently than the
-      // deleting bridge's projectCwd(); the existence probe must keep the
-      // tombstone a flip on the REAL row, not a second INSERT.
-      await upsertSessionTask({ workspaceKey: "/real/key", taskId: "sess_dk", title: "t" });
-      const ok = await softDeleteTask({ taskId: "sess_dk", workspacePath: "/other/cwd" });
-      expect(ok).toBe(true);
-      expect(rows.size).toBe(1);
-      expect(rows.get("/real/key\u0000sess_dk")!.deleted).toBe(1);
-      expect(rows.get("/real/key\u0000sess_dk")!.workspace_key).toBe("/real/key");
-    });
-
-    it("is idempotent — a second delete succeeds and keeps the row single", async () => {
-      await upsertSessionTask({ workspaceKey: "/ws", taskId: "sess_d2", title: "t" });
-      await softDeleteTask({ taskId: "sess_d2", workspacePath: "/ws" });
-      const firstAt = rows.get("/ws\u0000sess_d2")!.updated_at;
-
-      const ok = await softDeleteTask({ taskId: "sess_d2", workspacePath: "/ws" });
-      expect(ok).toBe(true);
-      expect(rows.size).toBe(1);
-      expect(rows.get("/ws\u0000sess_d2")!.deleted).toBe(1);
-      // The INSERT OR IGNORE branch did not reset the row; only the UPDATE's
-      // updated_at refresh may differ.
-      expect(rows.get("/ws\u0000sess_d2")!.updated_at).toBeGreaterThanOrEqual(firstAt);
+      workspace_path: "/old/proj",
     });
   });
 
-  describe("softDeleteWorkspaceTasks", () => {
-    it("flips every non-deleted row of the workspace and returns the count", async () => {
-      await upsertSessionTask({ workspaceKey: "/proj", taskId: "s1", title: "" });
-      await upsertSessionTask({ workspaceKey: "/proj", taskId: "s2", title: "" });
-      await upsertSessionTask({ workspaceKey: "/other", taskId: "s3", title: "" });
+  it("defaults the tombstone title when none is given", async () => {
+    await softDeleteTask({ taskId: "sess_notitle", workspacePath: "/ws" });
 
-      const flipped = await softDeleteWorkspaceTasks("/proj");
-      expect(flipped).toBe(2);
-      expect(rows.get("/proj\u0000s1")!.deleted).toBe(1);
-      expect(rows.get("/proj\u0000s2")!.deleted).toBe(1);
-      // Other workspaces untouched.
-      expect(rows.get("/other\u0000s3")!.deleted).toBe(0);
-    });
-
-    it("is idempotent — already-deleted rows are not counted again", async () => {
-      await upsertSessionTask({ workspaceKey: "/proj", taskId: "s1", title: "" });
-      await softDeleteWorkspaceTasks("/proj");
-      expect(await softDeleteWorkspaceTasks("/proj")).toBe(0);
-    });
+    expect(row("sess_notitle")["title"]).toBe("deleted session");
   });
 
-  describe("reviveTombstonesOnActivity", () => {
-    it("revives the whole workspace when every row is hidden (project reopen)", async () => {
-      await upsertSessionTask({ workspaceKey: "/proj", taskId: "s1", title: "" });
-      await upsertSessionTask({ workspaceKey: "/proj", taskId: "s2", title: "" });
-      await upsertSessionTask({ workspaceKey: "/other", taskId: "s3", title: "" });
-      await softDeleteWorkspaceTasks("/proj");
-      await softDeleteTask({ taskId: "s3", workspacePath: "/other" });
+  it("does not duplicate a row whose workspace_key spells differently", async () => {
+    // A desktop-created row may key the workspace differently than the
+    // deleting bridge's projectCwd(); the existence probe must keep the
+    // tombstone a flip on the REAL row, not a second INSERT.
+    await seedSession("sess_dk", "/real/key", "t");
 
-      // Touching ANY one conversation of the deleted project revives all of
-      // them — reopening a project must bring it back whole.
-      const revived = await reviveTombstonesOnActivity({
-        taskId: "s1",
-        workspacePath: "/proj",
-      });
-      expect(revived).toBe(2);
-      expect(rows.get("/proj\u0000s1")!.deleted).toBe(0);
-      expect(rows.get("/proj\u0000s2")!.deleted).toBe(0);
-      // Other workspaces keep their tombstones.
-      expect(rows.get("/other\u0000s3")!.deleted).toBe(1);
-    });
+    const ok = await softDeleteTask({ taskId: "sess_dk", workspacePath: "/other/cwd" });
 
-    it("revives nothing project-wide while a visible row remains", async () => {
-      await upsertSessionTask({ workspaceKey: "/proj", taskId: "s_live", title: "" });
-      await upsertSessionTask({ workspaceKey: "/proj", taskId: "s_gone", title: "" });
-      await softDeleteTask({ taskId: "s_gone", workspacePath: "/proj" });
-
-      // Individually deleted sessions of an ACTIVE project stay deleted…
-      const revived = await reviveTombstonesOnActivity({
-        taskId: "unrelated",
-        workspacePath: "/proj",
-      });
-      expect(revived).toBe(0);
-      expect(rows.get("/proj\u0000s_gone")!.deleted).toBe(1);
-    });
-
-    it("revives a single used session by task id", async () => {
-      await upsertSessionTask({ workspaceKey: "/proj", taskId: "s_used", title: "" });
-      await upsertSessionTask({ workspaceKey: "/proj", taskId: "s_idle", title: "" });
-      await softDeleteWorkspaceTasks("/proj");
-      // A visible row elsewhere in the workspace suppresses the project-wide
-      // branch; only the USED session comes back.
-      rows.get("/proj\u0000s_idle")!.deleted = 0;
-
-      const revived = await reviveTombstonesOnActivity({
-        taskId: "s_used",
-        workspacePath: "/proj",
-      });
-      expect(revived).toBe(1);
-      expect(rows.get("/proj\u0000s_used")!.deleted).toBe(0);
-    });
-
-    it("never revives archived rows (the desktop's own marker)", async () => {
-      await upsertSessionTask({ workspaceKey: "/proj", taskId: "s_arch", title: "" });
-      await upsertSessionTask({ workspaceKey: "/proj", taskId: "s_del", title: "" });
-      await softDeleteWorkspaceTasks("/proj");
-      rows.get("/proj\u0000s_arch")!.archived = 1;
-
-      const revived = await reviveTombstonesOnActivity({ workspacePath: "/proj" });
-      expect(revived).toBe(1);
-      expect(rows.get("/proj\u0000s_del")!.deleted).toBe(0);
-      // Archived stays archived AND deleted — un-deleting would not unhide it.
-      expect(rows.get("/proj\u0000s_arch")!.archived).toBe(1);
-      expect(rows.get("/proj\u0000s_arch")!.deleted).toBe(1);
-    });
-
-    it("is idempotent — a second touch revives nothing", async () => {
-      await upsertSessionTask({ workspaceKey: "/proj", taskId: "s1", title: "" });
-      await softDeleteWorkspaceTasks("/proj");
-      expect(await reviveTombstonesOnActivity({ workspacePath: "/proj" })).toBe(1);
-      expect(await reviveTombstonesOnActivity({ workspacePath: "/proj" })).toBe(0);
-    });
-
-    it("probeGone splits a mass revival: gone ids retire, stored ids revive (#376)", async () => {
-      await upsertSessionTask({ workspaceKey: "/proj", taskId: "s_kept", title: "" });
-      await upsertSessionTask({ workspaceKey: "/proj", taskId: "s_purged", title: "" });
-      await upsertSessionTask({ workspaceKey: "/proj", taskId: "s_softdel", title: "" });
-      await softDeleteWorkspaceTasks("/proj");
-
-      const probed: string[][] = [];
-      const revived = await reviveTombstonesOnActivity({
-        workspacePath: "/proj",
-        probeGone: async (ids) => {
-          probed.push([...ids]);
-          // Upstream dropped s_purged's bytes and soft-deleted s_softdel —
-          // resume refuses both, so both retire.
-          return new Set(["s_purged", "s_softdel"]);
-        },
-      });
-      expect(probed).toEqual([["s_kept", "s_purged", "s_softdel"]]);
-      expect(revived).toBe(1);
-      expect(rows.get("/proj\u0000s_kept")!.deleted).toBe(0);
-      expect(rows.get("/proj\u0000s_kept")!.archived).toBe(0);
-      // Retired rows keep deleted=1 AND gain archived=1 — hidden forever,
-      // never revived again, and the hub's deleted-resume guard still fires.
-      expect(rows.get("/proj\u0000s_purged")!.deleted).toBe(1);
-      expect(rows.get("/proj\u0000s_purged")!.archived).toBe(1);
-      expect(rows.get("/proj\u0000s_softdel")!.deleted).toBe(1);
-      expect(rows.get("/proj\u0000s_softdel")!.archived).toBe(1);
-      // Still hidden from every listing.
-      expect((await hiddenTaskIds()).size).toBe(2);
-    });
-
-    it("probeGone throwing degrades to the blind revival (no verdict)", async () => {
-      await upsertSessionTask({ workspaceKey: "/proj", taskId: "s1", title: "" });
-      await softDeleteWorkspaceTasks("/proj");
-
-      const revived = await reviveTombstonesOnActivity({
-        workspacePath: "/proj",
-        probeGone: async () => {
-          throw new Error("probe boom");
-        },
-      });
-      expect(revived).toBe(1);
-      expect(rows.get("/proj\u0000s1")!.deleted).toBe(0);
-    });
-
-    it("probeGone is not consulted while a visible row remains (common path costs nothing)", async () => {
-      await upsertSessionTask({ workspaceKey: "/proj", taskId: "s_live", title: "" });
-      await upsertSessionTask({ workspaceKey: "/proj", taskId: "s_tomb", title: "" });
-      await softDeleteTask({ taskId: "s_tomb", workspacePath: "/proj" });
-
-      let probed = 0;
-      const revived = await reviveTombstonesOnActivity({
-        workspacePath: "/proj",
-        probeGone: async () => {
-          probed++;
-          return new Set<string>();
-        },
-      });
-      expect(probed).toBe(0);
-      expect(revived).toBe(0);
-      expect(rows.get("/proj\u0000s_tomb")!.deleted).toBe(1);
-    });
-
-    it("the task-scope flip skips retired rows even when the id is used directly", async () => {
-      await upsertSessionTask({ workspaceKey: "/proj", taskId: "s_retired", title: "" });
-      await softDeleteTask({ taskId: "s_retired", workspacePath: "/proj" });
-      expect(await retireTasks(["s_retired"])).toBe(1);
-
-      // A direct "use" of the retired id flips nothing — the row must not
-      // degrade into a deleted=0+archived=1 pseudo-user-archive.
-      const revived = await reviveTombstonesOnActivity({ taskId: "s_retired" });
-      expect(revived).toBe(0);
-      expect(rows.get("/proj\u0000s_retired")!.deleted).toBe(1);
-      expect(rows.get("/proj\u0000s_retired")!.archived).toBe(1);
-    });
+    expect(ok).toBe(true);
+    expect(rowCount("sess_dk")).toBe(1);
+    expect(row("sess_dk")).toMatchObject({ deleted: 1, workspace_key: "/real/key" });
   });
 
-  describe("retireTasks / deleteTaskRows / taskWorkspacePath / workspaceTaskIds (#376)", () => {
-    it("retireTasks only touches tombstoned rows — live rows keep their flags", async () => {
-      await upsertSessionTask({ workspaceKey: "/ws", taskId: "s_live", title: "" });
-      await upsertSessionTask({ workspaceKey: "/ws", taskId: "s_tomb", title: "" });
-      await softDeleteTask({ taskId: "s_tomb", workspacePath: "/ws" });
+  it("is idempotent — a second delete succeeds and keeps the row single", async () => {
+    await seedSession("sess_d2", "/ws", "t");
+    await softDeleteTask({ taskId: "sess_d2", workspacePath: "/ws" });
+    const firstAt = row("sess_d2")["updated_at"] as number;
 
-      expect(await retireTasks(["s_live", "s_tomb", "absent_id"])).toBe(1);
-      expect(rows.get("/ws\u0000s_live")!.archived).toBe(0);
-      expect(rows.get("/ws\u0000s_live")!.deleted).toBe(0);
-      expect(rows.get("/ws\u0000s_tomb")!.archived).toBe(1);
-      expect(rows.get("/ws\u0000s_tomb")!.deleted).toBe(1);
-    });
+    const ok = await softDeleteTask({ taskId: "sess_d2", workspacePath: "/ws" });
 
-    it("deleteTaskRows removes the rows outright (hard-delete success path)", async () => {
-      await upsertSessionTask({ workspaceKey: "/ws", taskId: "s1", title: "" });
-      await upsertSessionTask({ workspaceKey: "/ws", taskId: "s2", title: "" });
+    expect(ok).toBe(true);
+    expect(rowCount("sess_d2")).toBe(1);
+    expect(row("sess_d2")["deleted"]).toBe(1);
+    // The existence probe did not reset the row; only the UPDATE's
+    // updated_at refresh may differ.
+    expect(row("sess_d2")["updated_at"] as number).toBeGreaterThanOrEqual(firstAt);
+  });
+});
 
-      expect(await deleteTaskRows(["s1", "absent_id"])).toBe(1);
-      expect(rows.has("/ws\u0000s1")).toBe(false);
-      expect(rows.has("/ws\u0000s2")).toBe(true);
-    });
+describe("softDeleteWorkspaceTasks", () => {
+  it("flips every non-deleted row of the workspace and returns the count", async () => {
+    await seedSession("s1", "/proj");
+    await seedSession("s2", "/proj");
+    await seedSession("s3", "/other");
 
-    it("taskWorkspacePath reads the recorded workspace, null when absent", async () => {
-      await upsertSessionTask({ workspaceKey: "/recorded/ws", taskId: "s1", title: "" });
-      expect(await taskWorkspacePath("s1")).toBe("/recorded/ws");
-      expect(await taskWorkspacePath("never_created")).toBeNull();
-    });
+    const flipped = await softDeleteWorkspaceTasks("/proj");
 
-    it("workspaceTaskIds lists every id of the workspace regardless of flags", async () => {
-      await upsertSessionTask({ workspaceKey: "/proj", taskId: "s_live", title: "" });
-      await upsertSessionTask({ workspaceKey: "/proj", taskId: "s_tomb", title: "" });
-      await upsertSessionTask({ workspaceKey: "/other", taskId: "s_x", title: "" });
-      await softDeleteTask({ taskId: "s_tomb", workspacePath: "/proj" });
-
-      const ids = await workspaceTaskIds("/proj");
-      expect(ids.sort()).toEqual(["s_live", "s_tomb"]);
-    });
+    expect(flipped).toBe(2);
+    expect(row("s1")["deleted"]).toBe(1);
+    expect(row("s2")["deleted"]).toBe(1);
+    // Other workspaces untouched.
+    expect(row("s3")["deleted"]).toBe(0);
   });
 
-  describe("hiddenTaskIds / isTaskDeleted", () => {
-    it("collects deleted AND archived rows (desktop archive hides too)", async () => {
-      await upsertSessionTask({ workspaceKey: "/ws", taskId: "s_del", title: "" });
-      await upsertSessionTask({ workspaceKey: "/ws", taskId: "s_arch", title: "" });
-      await upsertSessionTask({ workspaceKey: "/ws", taskId: "s_live", title: "" });
-      await softDeleteTask({ taskId: "s_del", workspacePath: "/ws" });
-      rows.get("/ws\u0000s_arch")!.archived = 1;
+  it("is idempotent — already-deleted rows are not counted again", async () => {
+    await seedSession("s1", "/proj");
+    await softDeleteWorkspaceTasks("/proj");
 
-      const hidden = await hiddenTaskIds();
-      expect(hidden.has("s_del")).toBe(true);
-      expect(hidden.has("s_arch")).toBe(true);
-      expect(hidden.has("s_live")).toBe(false);
-      expect(hidden.size).toBe(2);
-    });
+    expect(await softDeleteWorkspaceTasks("/proj")).toBe(0);
+  });
+});
 
-    it("isTaskDeleted: true only for deleted rows, false for absent ones", async () => {
-      await upsertSessionTask({ workspaceKey: "/ws", taskId: "s_ok", title: "" });
-      await softDeleteTask({ taskId: "s_gone", workspacePath: "/ws" });
-      // An ARCHIVED row is hidden but not deleted — resume may still refuse
-      // there, but the tombstone predicate itself must stay precise.
-      await upsertSessionTask({ workspaceKey: "/ws", taskId: "s_arch2", title: "" });
-      rows.get("/ws\u0000s_arch2")!.archived = 1;
+describe("reviveTombstonesOnActivity", () => {
+  it("revives the whole workspace when every row is hidden (project reopen)", async () => {
+    await seedSession("s1", "/proj");
+    await seedSession("s2", "/proj");
+    await seedSession("s3", "/other");
+    await softDeleteWorkspaceTasks("/proj");
+    await softDeleteTask({ taskId: "s3", workspacePath: "/other" });
 
-      expect(await isTaskDeleted("s_gone")).toBe(true);
-      expect(await isTaskDeleted("s_ok")).toBe(false);
-      expect(await isTaskDeleted("s_arch2")).toBe(false);
-      // Absent row: unknown ≠ deleted (bogus resume ids keep their honest window).
-      expect(await isTaskDeleted("never_created")).toBe(false);
-    });
+    // Touching ANY one conversation of the deleted project revives all of
+    // them — reopening a project must bring it back whole.
+    const revived = await reviveTombstonesOnActivity({ taskId: "s1", workspacePath: "/proj" });
+
+    expect(revived).toBe(2);
+    expect(row("s1")["deleted"]).toBe(0);
+    expect(row("s2")["deleted"]).toBe(0);
+    // Other workspaces keep their tombstones.
+    expect(row("s3")["deleted"]).toBe(1);
   });
 
-  describe("renameSessionTask", () => {
-    it("refuses to rename a deleted row (tombstone stays sticky)", async () => {
-      await upsertSessionTask({ workspaceKey: "/ws", taskId: "sess_rd", title: "old" });
-      await softDeleteTask({ taskId: "sess_rd", workspacePath: "/ws" });
+  it("revives nothing project-wide while a visible row remains", async () => {
+    await seedSession("s_live", "/proj");
+    await seedSession("s_gone", "/proj");
+    await softDeleteTask({ taskId: "s_gone", workspacePath: "/proj" });
 
-      const ok = await renameSessionTask("sess_rd", "new name");
-      expect(ok).toBe(false);
-      expect(rows.get("/ws\u0000sess_rd")!.title).toBe("old");
-      expect(rows.get("/ws\u0000sess_rd")!.title_overridden).toBe(0);
+    // Individually deleted sessions of an ACTIVE project stay deleted…
+    const revived = await reviveTombstonesOnActivity({
+      taskId: "unrelated",
+      workspacePath: "/proj",
     });
 
-    it("renames normally on a live row", async () => {
-      await upsertSessionTask({ workspaceKey: "/ws", taskId: "sess_rn", title: "old" });
-      const ok = await renameSessionTask("sess_rn", "new name");
-      expect(ok).toBe(true);
-      expect(rows.get("/ws\u0000sess_rn")!.title).toBe("new name");
-      expect(rows.get("/ws\u0000sess_rn")!.title_overridden).toBe(1);
-    });
+    expect(revived).toBe(0);
+    expect(row("s_gone")["deleted"]).toBe(1);
   });
 
-  describe("readTaskTitle", () => {
-    it("returns the durable user rename (title + overridden pin)", async () => {
-      await upsertSessionTask({ workspaceKey: "/ws", taskId: "sess_pin", title: "auto" });
-      await renameSessionTask("sess_pin", "my name");
-      expect(await readTaskTitle("sess_pin")).toEqual({ title: "my name", overridden: true });
-    });
+  it("revives a single used session by task id", async () => {
+    await seedSession("s_used", "/proj");
+    await seedSession("s_idle", "/proj");
+    await softDeleteWorkspaceTasks("/proj");
+    // A visible row elsewhere in the workspace suppresses the project-wide
+    // branch; only the USED session comes back.
+    db.prepare("UPDATE tasks SET deleted = 0 WHERE task_id = ?").run("s_idle");
 
-    it("returns an unpinned auto title as overridden:false", async () => {
-      await upsertSessionTask({ workspaceKey: "/ws", taskId: "sess_auto", title: "auto" });
-      expect(await readTaskTitle("sess_auto")).toEqual({ title: "auto", overridden: false });
-    });
+    const revived = await reviveTombstonesOnActivity({ taskId: "s_used", workspacePath: "/proj" });
 
-    it("null for a deleted row or an absent row", async () => {
-      await upsertSessionTask({ workspaceKey: "/ws", taskId: "sess_del_r", title: "x" });
-      await softDeleteTask({ taskId: "sess_del_r", workspacePath: "/ws" });
-      expect(await readTaskTitle("sess_del_r")).toBeNull();
-      expect(await readTaskTitle("never_created")).toBeNull();
-    });
+    expect(revived).toBe(1);
+    expect(row("s_used")["deleted"]).toBe(0);
   });
 
-  describe("overriddenTaskTitles", () => {
-    it("maps only visible user-renamed rows", async () => {
-      await upsertSessionTask({ workspaceKey: "/ws", taskId: "s_ov1", title: "auto1" });
-      await upsertSessionTask({ workspaceKey: "/ws", taskId: "s_ov2", title: "auto2" });
-      await upsertSessionTask({ workspaceKey: "/ws", taskId: "s_plain", title: "auto3" });
-      await upsertSessionTask({ workspaceKey: "/ws", taskId: "s_ovdel", title: "auto4" });
-      await renameSessionTask("s_ov1", "name one");
-      await renameSessionTask("s_ov2", "name two");
-      await renameSessionTask("s_ovdel", "deleted rename");
-      await softDeleteTask({ taskId: "s_ovdel", workspacePath: "/ws" });
+  it("never revives archived rows (the desktop's own marker)", async () => {
+    await seedSession("s_arch", "/proj");
+    await seedSession("s_del", "/proj");
+    await softDeleteWorkspaceTasks("/proj");
+    db.prepare("UPDATE tasks SET archived = 1 WHERE task_id = ?").run("s_arch");
 
-      const map = await overriddenTaskTitles();
-      expect(map.get("s_ov1")).toBe("name one");
-      expect(map.get("s_ov2")).toBe("name two");
-      expect(map.has("s_plain")).toBe(false);
-      expect(map.has("s_ovdel")).toBe(false);
+    const revived = await reviveTombstonesOnActivity({ workspacePath: "/proj" });
+
+    expect(revived).toBe(1);
+    expect(row("s_del")["deleted"]).toBe(0);
+    // Archived stays archived AND deleted — un-deleting would not unhide it.
+    expect(row("s_arch")["archived"]).toBe(1);
+    expect(row("s_arch")["deleted"]).toBe(1);
+  });
+
+  it("is idempotent — a second touch revives nothing", async () => {
+    await seedSession("s1", "/proj");
+    await softDeleteWorkspaceTasks("/proj");
+
+    expect(await reviveTombstonesOnActivity({ workspacePath: "/proj" })).toBe(1);
+    expect(await reviveTombstonesOnActivity({ workspacePath: "/proj" })).toBe(0);
+  });
+
+  it("probeGone splits a mass revival: gone ids retire, stored ids revive (#376)", async () => {
+    await seedSession("s_kept", "/proj");
+    await seedSession("s_purged", "/proj");
+    await seedSession("s_softdel", "/proj");
+    await softDeleteWorkspaceTasks("/proj");
+
+    const probed: string[][] = [];
+    const revived = await reviveTombstonesOnActivity({
+      workspacePath: "/proj",
+      probeGone: async (ids) => {
+        probed.push([...ids]);
+        // Upstream dropped s_purged's bytes and soft-deleted s_softdel —
+        // resume refuses both, so both retire.
+        return new Set(["s_purged", "s_softdel"]);
+      },
     });
+
+    expect(probed).toEqual([["s_kept", "s_purged", "s_softdel"]]);
+    expect(revived).toBe(1);
+    expect(row("s_kept")["deleted"]).toBe(0);
+    expect(row("s_kept")["archived"]).toBe(0);
+    // Retired rows keep deleted=1 AND gain archived=1 — hidden forever,
+    // never revived again, and the hub's deleted-resume guard still fires.
+    expect(row("s_purged")).toMatchObject({ deleted: 1, archived: 1 });
+    expect(row("s_softdel")).toMatchObject({ deleted: 1, archived: 1 });
+    // Still hidden from every listing.
+    expect((await hiddenTaskIds()).size).toBe(2);
+  });
+
+  it("probeGone throwing degrades to the blind revival (no verdict)", async () => {
+    await seedSession("s1", "/proj");
+    await softDeleteWorkspaceTasks("/proj");
+
+    const revived = await reviveTombstonesOnActivity({
+      workspacePath: "/proj",
+      probeGone: async () => {
+        throw new Error("probe boom");
+      },
+    });
+
+    expect(revived).toBe(1);
+    expect(row("s1")["deleted"]).toBe(0);
+  });
+
+  it("probeGone is not consulted while a visible row remains (common path costs nothing)", async () => {
+    await seedSession("s_live", "/proj");
+    await seedSession("s_tomb", "/proj");
+    await softDeleteTask({ taskId: "s_tomb", workspacePath: "/proj" });
+
+    let probed = 0;
+    const revived = await reviveTombstonesOnActivity({
+      workspacePath: "/proj",
+      probeGone: async () => {
+        probed++;
+        return new Set<string>();
+      },
+    });
+
+    expect(probed).toBe(0);
+    expect(revived).toBe(0);
+    expect(row("s_tomb")["deleted"]).toBe(1);
+  });
+
+  it("the task-scope flip skips retired rows even when the id is used directly", async () => {
+    await seedSession("s_retired", "/proj");
+    await softDeleteTask({ taskId: "s_retired", workspacePath: "/proj" });
+    expect(await retireTasks(["s_retired"])).toBe(1);
+
+    // A direct "use" of the retired id flips nothing — the row must not
+    // degrade into a deleted=0+archived=1 pseudo-user-archive.
+    const revived = await reviveTombstonesOnActivity({ taskId: "s_retired" });
+
+    expect(revived).toBe(0);
+    expect(row("s_retired")).toMatchObject({ deleted: 1, archived: 1 });
+  });
+});
+
+describe("retireTasks / deleteTaskRows / taskWorkspacePath / workspaceTaskIds (#376)", () => {
+  it("retireTasks only touches tombstoned rows — live rows keep their flags", async () => {
+    await seedSession("s_live", "/ws");
+    await seedSession("s_tomb", "/ws");
+    await softDeleteTask({ taskId: "s_tomb", workspacePath: "/ws" });
+
+    expect(await retireTasks(["s_live", "s_tomb", "absent_id"])).toBe(1);
+    expect(row("s_live")).toMatchObject({ archived: 0, deleted: 0 });
+    expect(row("s_tomb")).toMatchObject({ archived: 1, deleted: 1 });
+  });
+
+  it("deleteTaskRows removes the rows outright (hard-delete success path)", async () => {
+    await seedSession("s1", "/ws");
+    await seedSession("s2", "/ws");
+
+    expect(await deleteTaskRows(["s1", "absent_id"])).toBe(1);
+    expect(rowCount("s1")).toBe(0);
+    expect(rowCount("s2")).toBe(1);
+  });
+
+  it("taskWorkspacePath reads the recorded workspace, null when absent", async () => {
+    await seedSession("s1", "/recorded/ws");
+
+    expect(await taskWorkspacePath("s1")).toBe("/recorded/ws");
+    expect(await taskWorkspacePath("never_created")).toBeNull();
+  });
+
+  it("workspaceTaskIds lists every id of the workspace regardless of flags", async () => {
+    await seedSession("s_live", "/proj");
+    await seedSession("s_tomb", "/proj");
+    await seedSession("s_x", "/other");
+    await softDeleteTask({ taskId: "s_tomb", workspacePath: "/proj" });
+
+    const ids = await workspaceTaskIds("/proj");
+
+    expect(ids.sort()).toEqual(["s_live", "s_tomb"]);
+  });
+});
+
+describe("hiddenTaskIds / isTaskDeleted", () => {
+  it("collects deleted AND archived rows (desktop archive hides too)", async () => {
+    await seedSession("s_del", "/ws");
+    await seedSession("s_arch", "/ws");
+    await seedSession("s_live", "/ws");
+    await softDeleteTask({ taskId: "s_del", workspacePath: "/ws" });
+    db.prepare("UPDATE tasks SET archived = 1 WHERE task_id = ?").run("s_arch");
+
+    const hidden = await hiddenTaskIds();
+
+    expect(hidden.has("s_del")).toBe(true);
+    expect(hidden.has("s_arch")).toBe(true);
+    expect(hidden.has("s_live")).toBe(false);
+    expect(hidden.size).toBe(2);
+  });
+
+  it("isTaskDeleted: true only for deleted rows, false for absent ones", async () => {
+    await seedSession("s_ok", "/ws");
+    await softDeleteTask({ taskId: "s_gone", workspacePath: "/ws" });
+    // An ARCHIVED row is hidden but not deleted — resume may still refuse
+    // there, but the tombstone predicate itself must stay precise.
+    await seedSession("s_arch2", "/ws");
+    db.prepare("UPDATE tasks SET archived = 1 WHERE task_id = ?").run("s_arch2");
+
+    expect(await isTaskDeleted("s_gone")).toBe(true);
+    expect(await isTaskDeleted("s_ok")).toBe(false);
+    expect(await isTaskDeleted("s_arch2")).toBe(false);
+    // Absent row: unknown ≠ deleted (bogus resume ids keep their honest window).
+    expect(await isTaskDeleted("never_created")).toBe(false);
+  });
+});
+
+describe("renameSessionTask", () => {
+  it("refuses to rename a deleted row (tombstone stays sticky)", async () => {
+    await seedSession("sess_rd", "/ws", "old");
+    await softDeleteTask({ taskId: "sess_rd", workspacePath: "/ws" });
+
+    const ok = await renameSessionTask("sess_rd", "new name");
+
+    expect(ok).toBe(false);
+    expect(row("sess_rd")).toMatchObject({ title: "old", title_overridden: 0 });
+  });
+
+  it("renames normally on a live row", async () => {
+    await seedSession("sess_rn", "/ws", "old");
+
+    const ok = await renameSessionTask("sess_rn", "new name");
+
+    expect(ok).toBe(true);
+    expect(row("sess_rn")).toMatchObject({ title: "new name", title_overridden: 1 });
+  });
+
+  it("truncates to 80 characters and rejects blank titles", async () => {
+    await seedSession("sess_long", "/ws", "old");
+
+    expect(await renameSessionTask("sess_long", "x".repeat(120))).toBe(true);
+    expect(String(row("sess_long")["title"])).toHaveLength(80);
+
+    expect(await renameSessionTask("sess_long", "   ")).toBe(false);
+    expect(String(row("sess_long")["title"])).toHaveLength(80);
+  });
+});
+
+describe("readTaskTitle / isTitleOverridden", () => {
+  it("returns the durable user rename (title + overridden pin)", async () => {
+    await seedSession("sess_pin", "/ws", "auto");
+    await renameSessionTask("sess_pin", "my name");
+
+    expect(await readTaskTitle("sess_pin")).toEqual({ title: "my name", overridden: true });
+    expect(await isTitleOverridden("sess_pin")).toBe(true);
+  });
+
+  it("returns an unpinned auto title as overridden:false", async () => {
+    await seedSession("sess_auto", "/ws", "auto");
+
+    expect(await readTaskTitle("sess_auto")).toEqual({ title: "auto", overridden: false });
+    expect(await isTitleOverridden("sess_auto")).toBe(false);
+  });
+
+  it("null for a deleted row or an absent row", async () => {
+    await seedSession("sess_del_r", "/ws", "x");
+    await softDeleteTask({ taskId: "sess_del_r", workspacePath: "/ws" });
+
+    expect(await readTaskTitle("sess_del_r")).toBeNull();
+    expect(await readTaskTitle("never_created")).toBeNull();
+  });
+});
+
+describe("overriddenTaskTitles", () => {
+  it("maps only visible user-renamed rows", async () => {
+    await seedSession("s_ov1", "/ws", "auto1");
+    await seedSession("s_ov2", "/ws", "auto2");
+    await seedSession("s_plain", "/ws", "auto3");
+    await seedSession("s_ovdel", "/ws", "auto4");
+    await renameSessionTask("s_ov1", "name one");
+    await renameSessionTask("s_ov2", "name two");
+    await renameSessionTask("s_ovdel", "deleted rename");
+    await softDeleteTask({ taskId: "s_ovdel", workspacePath: "/ws" });
+
+    const map = await overriddenTaskTitles();
+
+    expect(map.get("s_ov1")).toBe("name one");
+    expect(map.get("s_ov2")).toBe("name two");
+    expect(map.has("s_plain")).toBe(false);
+    expect(map.has("s_ovdel")).toBe(false);
+  });
+});
+
+describe("isSelectableWorkspace / listKnownWorkspaces", () => {
+  it("rejects degenerate, temp and ZCode data roots; accepts a real project dir", () => {
+    expect(isSelectableWorkspace("")).toBe(false);
+    expect(isSelectableWorkspace("/")).toBe(false);
+    expect(isSelectableWorkspace("/tmp")).toBe(false);
+    expect(isSelectableWorkspace(path.join(tmpdir(), "project"))).toBe(false);
+    expect(isSelectableWorkspace(path.join(zcodeHomeDir(), "v2"))).toBe(false);
+    // A moved/deleted project disappears from the list.
+    expect(isSelectableWorkspace(path.join(process.cwd(), "no-such-dir"))).toBe(false);
+    expect(isSelectableWorkspace(process.cwd())).toBe(true);
+  });
+
+  it("lists workspaces with visible rows and filters unresolvable paths", async () => {
+    await seedSession("s_known", process.cwd(), "known");
+    await seedSession("s_unknown", "/no/such/workspace", "unknown");
+    await seedSession("s_hidden", process.cwd(), "hidden");
+    await softDeleteTask({ taskId: "s_hidden", workspacePath: process.cwd() });
+
+    expect(await listKnownWorkspaces()).toEqual([
+      { workspacePath: process.cwd(), sessions: 1, lastActive: T0 },
+    ]);
   });
 });

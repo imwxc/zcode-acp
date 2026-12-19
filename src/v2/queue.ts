@@ -101,6 +101,21 @@ export function ingestV4Frame(params: unknown): void {
 /** Per-session consumers of every logical frame of a topic (the child-session mirror). */
 const frameConsumers = new Map<string, Set<(frame: unknown) => void>>();
 
+/** Consumers of `sessions-index/<workspace>` logical frames (the App
+ *  task-index mirror) — one set, keyed nowhere: the mirror module decides
+ *  what it owns by session id. */
+const sessionsIndexConsumers = new Set<(payload: Record<string, unknown>) => void>();
+
+/** Observe every logical frame of a workspace's sessions-index topic. */
+export function onSessionsIndexFrames(
+  consumer: (payload: Record<string, unknown>) => void,
+): () => void {
+  sessionsIndexConsumers.add(consumer);
+  return () => {
+    sessionsIndexConsumers.delete(consumer);
+  };
+}
+
 /** Observe every logical frame of a session's topic; returns the unsubscribe. */
 export function onV4Frames(
   zcodeSid: string,
@@ -122,6 +137,16 @@ function ingestLogicalFrame(frame: unknown): void {
   const f = (frame as { frame?: unknown } | null)?.frame;
   if (!f || typeof f !== "object") return;
   const { topic, payload } = f as { topic?: string; payload?: Record<string, unknown> };
+  if (topic?.startsWith("sessions-index/") && payload) {
+    for (const consumer of sessionsIndexConsumers) {
+      try {
+        consumer(payload);
+      } catch (e) {
+        warn(`v4 sessions-index frame consumer failed: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
+    return;
+  }
   const sessionId = topic?.startsWith("conversation/") ? topic.slice("conversation/".length) : "";
   if (!sessionId || !payload) return;
   if (payload.kind === "snapshot") {

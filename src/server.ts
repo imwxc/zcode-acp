@@ -39,6 +39,11 @@ import {
   resolveWorkflowGate,
   type WorkflowGate,
 } from "./config/workflow-gate.js";
+import {
+  resetAppSessionMirror,
+  startAppSessionMirror,
+  stopAppSessionMirror,
+} from "./app-session-mirror.js";
 import { BackgroundTaskListener } from "./handlers/background-tasks.js";
 import { failBackendCompactions, settleCompaction } from "./handlers/compaction.js";
 import { emitSessionTurnState, enqueueSessionSend, TURN_STATE_METHODS } from "./handlers/io.js";
@@ -827,6 +832,7 @@ export class ZcodeAcpServer {
   dispose(): void {
     this.disposed = true;
     clearInterval(this.sweep);
+    stopAppSessionMirror(this);
   }
 
   constructor(opts: { serveMode?: boolean; catalogProbe?: boolean } = {}) {
@@ -1104,6 +1110,10 @@ export class ZcodeAcpServer {
     backend.onV4Frame = (params) => {
       ingestV4Frame(params);
     };
+    // The App's session-fact stream on THIS backend generation: the mirror
+    // re-subscribes per workspace (a fresh process serves no prior topics).
+    resetAppSessionMirror(this);
+    startAppSessionMirror(this);
     // Startup progress (storage, plugins) reaches V2 clients waiting on a resume.
     backend.onStartupProgress = (method, params) => {
       void noteStartupProgress(this, method, params).catch(() => undefined);

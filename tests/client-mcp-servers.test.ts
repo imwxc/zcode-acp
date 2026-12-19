@@ -33,10 +33,6 @@ import { connect, connectV2, faces, type TestClient } from "./v2-helpers.js";
 vi.mock("../src/config/initial-model-catalog.js", () => ({
   probeInitialModelCatalog: async () => null,
 }));
-vi.mock("../src/tasks-index.js", () => ({
-  upsertSessionTask: async () => true,
-  updateSessionTitle: async () => true,
-}));
 vi.mock("../src/lazy-sessions.js", () => ({
   rememberLazySession: () => {},
   recordMaterializedSession: () => {},

@@ -21,13 +21,6 @@ import type { ZcodeMessage } from "../src/backend/types.js";
 import { ensureRealSession, loadSession, resumeSession } from "../src/handlers/session.js";
 import { ZcodeAcpServer } from "../src/server.js";
 
-// The real module writes the App's ~/.zcode/v2/tasks-index.sqlite — never
-// touch real disk in tests (same mock as session-lazy.test.ts).
-vi.mock("../src/tasks-index.js", () => ({
-  upsertSessionTask: async () => true,
-  updateSessionTitle: async () => true,
-}));
-
 // In-memory durable alias store (src/lazy-sessions.ts persists to
 // ~/.zcode/v2/acp-lazy-sessions.json — mocked for the same reason).
 const mockStore = new Map<string, { cwd: string; zcodeSid?: string; createdAt: number }>();

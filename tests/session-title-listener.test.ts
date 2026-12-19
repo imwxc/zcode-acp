@@ -9,7 +9,9 @@
  * sources are ignored.
  *
  * The listener's turn-end handling is covered here too: every ended turn
- * reaches tasks-index as the App's status.
+ * refreshes the session's App-row presentation (mode/model/searchable text)
+ * through app-session-mirror; the row's facts (title/outcome/recency) come
+ * from the backend's own sessions-index stream.
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -18,13 +20,15 @@ import { SessionTitleListener } from "../src/handlers/session-titles.js";
 import type { ZcodeAcpServer } from "../src/server.js";
 import type { ZcodeEvent } from "../src/backend/types.js";
 
-// tasks-index writes are persisted side effects — stub the module so tests
-// never touch the real ~/.zcode/v2/tasks-index.sqlite.
+// tasks-index is consulted for the durable rename pin; the presentation
+// refresh is a persisted backend read + tasks-index write. Stub both so tests
+// never touch the real ~/.zcode/v2/tasks-index.sqlite or spawn a backend.
 vi.mock("../src/tasks-index.js", () => ({
-  updateSessionTitle: vi.fn(async () => true),
   renameSessionTask: vi.fn(async () => true),
   isTitleOverridden: vi.fn(async () => false),
-  touchSessionTask: vi.fn(async () => true),
+}));
+vi.mock("../src/app-session-mirror.js", () => ({
+  refreshSessionPresentation: vi.fn(async () => {}),
 }));
 
 beforeEach(() => {
@@ -110,6 +114,8 @@ function titleEvent(payload: Record<string, unknown>, zcodeSid = "zcode_1"): Zco
 
 describe("SessionTitleListener", () => {
   it("adopts a generated title over the provisional first-prompt seed", async () => {
+    const { renameSessionTask } = await import("../src/tasks-index.js");
+    vi.mocked(renameSessionTask).mockClear();
     const server = makeServer("zcode_1", "acp_1");
     const l = new SessionTitleListener(server as unknown as ZcodeAcpServer, "zcode_1");
     l.handleEvent(
@@ -126,6 +132,9 @@ describe("SessionTitleListener", () => {
     expect(server.notifies[0]!.sessionId).toBe("acp_1");
     expect(server.notifies[0]!.update["sessionUpdate"]).toBe("session_info_update");
     expect(server.notifies[0]!.update["title"]).toBe("Fix the login bug");
+    // The App row's title is the backend's own sessions-index summary —
+    // title adoption writes nothing to tasks-index.
+    expect(renameSessionTask).not.toHaveBeenCalled();
   });
 
   it("auto-names exactly ONCE — a later generated push never retitles mid-conversation", async () => {
@@ -284,14 +293,17 @@ describe("SessionTitleListener — turn ends", () => {
     return { sessionId: zcodeSid, seq: 1, type, payload };
   }
 
-  it("records every ended turn in the App's status vocabulary", async () => {
-    const { touchSessionTask } = await import("../src/tasks-index.js");
-    vi.mocked(touchSessionTask).mockClear();
+  it("refreshes the App row presentation after every ended turn", async () => {
+    const { refreshSessionPresentation } = await import("../src/app-session-mirror.js");
+    vi.mocked(refreshSessionPresentation).mockClear();
+    const { renameSessionTask } = await import("../src/tasks-index.js");
+    vi.mocked(renameSessionTask).mockClear();
     const server = makeServer("zcode_1", "acp_1");
     const l = new SessionTitleListener(server as unknown as ZcodeAcpServer, "zcode_1");
 
     // resultType enum as verified against the 4.2.0 bundle; absent on an
-    // older backend's plain success.
+    // older backend's plain success. Every variant ends a turn identically:
+    // the outcome itself travels on the backend's sessions-index summary.
     l.handleEvent(turnEvent("turn.completed", { resultType: "success" }));
     l.handleEvent(turnEvent("turn.completed", { resultType: "cancelled" }));
     l.handleEvent(turnEvent("turn.completed", { resultType: "error_max_turns" }));
@@ -299,16 +311,14 @@ describe("SessionTitleListener — turn ends", () => {
     l.handleEvent(turnEvent("turn.failed", { message: "boom" }));
     l.handleEvent(turnEvent("turn.started", {}));
     l.handleEvent(titleEvent({ source: "generated", title: "still a title push" }));
-    // Each turn-end event lands through the listener's resolved tasks-index.
-    const calls = vi.mocked(touchSessionTask).mock.calls;
+    // Each turn-end event refreshes the row's presentation exactly once;
+    // turn.started and the title push are not turn ends.
+    const calls = vi.mocked(refreshSessionPresentation).mock.calls;
     await vi.waitFor(() => expect(calls).toHaveLength(5));
 
-    expect(calls).toEqual([
-      ["zcode_1", "completed"],
-      ["zcode_1", "interrupted"],
-      ["zcode_1", "error"],
-      ["zcode_1", "completed"],
-      ["zcode_1", "error"],
-    ]);
+    expect(calls).toEqual(Array.from({ length: 5 }, () => [server, "zcode_1"]));
+    // Turn ends no longer write tasks-index — the facts stream owns the row,
+    // and the presentation refresh owns its own persisted fields.
+    expect(renameSessionTask).not.toHaveBeenCalled();
   });
 });

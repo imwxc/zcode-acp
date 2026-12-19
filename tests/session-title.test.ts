@@ -11,27 +11,15 @@
  */
 
 import type * as acp from "@agentclientprotocol/sdk/unstable";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import type { ZcodeBackend } from "../src/backend/client.js";
 import type { ZcodeEvent } from "../src/backend/types.js";
 import { prompt } from "../src/handlers/session.js";
 import { ZcodeAcpServer } from "../src/server.js";
 
-// Record title persists so tests can assert the tasks-index write (the real
-// module writes the App's ~/.zcode/v2/tasks-index.sqlite — never in tests).
-const titlePersists: Array<{ taskId: string; title: string; text: string }> = [];
-vi.mock("../src/tasks-index.js", () => ({
-  upsertSessionTask: async () => true,
-  updateSessionTitle: async (taskId: string, title: string, text: string) => {
-    titlePersists.push({ taskId, title, text });
-    return true;
-  },
-}));
-
-beforeEach(() => {
-  titlePersists.length = 0;
-});
+// The App's tasks-index row is fed by the backend's own sessions-index stream
+// (app-session-mirror), not by this prompt path — nothing to stub here.
 
 /** cx recording every session_info_update title pushed to the editor. */
 function collectCx(): { cx: acp.AgentContext; titles: string[] } {
@@ -112,15 +100,11 @@ describe("one-shot session title (set once at the FIRST prompt)", () => {
     await vi.waitFor(() => expect(server.sessionTitles.get("sess_ts")).toBeTruthy());
     expect(server.sessionSummaries.get("sess_ts")?.title).toBe("first message question");
     expect(titles).toEqual(["first message question"]);
-    expect(titlePersists).toEqual([
-      { taskId: "zs_ts", title: "first message question", text: "first message question" },
-    ]);
 
     const result = await p;
     expect(result).toEqual({ stopReason: "end_turn" });
-    // end_turn did NOT re-set anything: still exactly one notify + one persist.
+    // end_turn did NOT re-set anything: still exactly one notify.
     expect(titles).toEqual(["first message question"]);
-    expect(titlePersists).toHaveLength(1);
   });
 
   it("a preempting second message cannot steal or change the title", async () => {
@@ -162,7 +146,6 @@ describe("one-shot session title (set once at the FIRST prompt)", () => {
     expect(server.sessionTitles.get("sess_ts")).toBe("first message question");
     expect(server.sessionSummaries.get("sess_ts")?.title).toBe("first message question");
     expect(titles).toEqual(["first message question"]);
-    expect(titlePersists).toHaveLength(1);
   });
 
   it("a later prompt in an already-titled session changes nothing", async () => {
@@ -180,7 +163,6 @@ describe("one-shot session title (set once at the FIRST prompt)", () => {
 
     expect(server.sessionTitles.get("sess_ts")).toBe("original title source");
     expect(titles).toEqual(["original title source"]);
-    expect(titlePersists).toHaveLength(1);
   });
 
   it("non-eligible (resumed) sessions never get an auto-title", async () => {
@@ -197,7 +179,6 @@ describe("one-shot session title (set once at the FIRST prompt)", () => {
     expect(result).toEqual({ stopReason: "end_turn" });
     expect(server.sessionTitles.size).toBe(0);
     expect(titles).toEqual([]);
-    expect(titlePersists).toHaveLength(0);
   });
 
   it("truncates multi-line first prompts to the first non-empty line, 80 chars", async () => {

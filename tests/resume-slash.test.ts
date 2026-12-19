@@ -15,13 +15,6 @@ import { handleSlashCommand} from "../src/handlers/slash.js";
 import { resumeIntoSession } from "../src/handlers/session.js";
 import { ZcodeAcpServer } from "../src/server.js";
 
-vi.mock("../src/tasks-index.js", () => ({
-  upsertSessionTask: async () => true,
-  updateSessionTitle: async () => true,
-  renameSessionTask: async () => true,
-  listKnownWorkspaces: async () => [],
-}));
-
 const { askSessionPickMock } = vi.hoisted(() => ({ askSessionPickMock: vi.fn() }));
 vi.mock("../src/handlers/server-requests.js", async (importOriginal) => {
   const orig = await importOriginal<typeof import("../src/handlers/server-requests.js")>();

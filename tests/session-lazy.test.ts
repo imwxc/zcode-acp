@@ -8,6 +8,10 @@
  * restart, via the durable alias store (mocked below).
  */
 
+import { mkdirSync, rmSync } from "node:fs";
+import { createRequire } from "node:module";
+import path from "node:path";
+
 import type * as acp from "@agentclientprotocol/sdk/unstable";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -23,29 +27,32 @@ import {
   setConfigOptionHandler,
 } from "../src/handlers/session.js";
 import { ZcodeAcpServer } from "../src/server.js";
+import { ZCODE_CREDS_PATH } from "../src/utils.js";
+
+// The production tasks-index loader's `import("node:sqlite")` hits vite's
+// module resolution; answered with the REAL module (as the index tests do).
+vi.mock("node:sqlite", async () => {
+  const { createRequire } = await import("node:module");
+  return createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite");
+});
 
 vi.mock("../src/config/initial-model-catalog.js", () => ({
   probeInitialModelCatalog: vi.fn(async () => null),
 }));
 import { probeInitialModelCatalog } from "../src/config/initial-model-catalog.js";
 
-// Record tasks-index upserts so tests can assert the App sync happens at
-// materialization (never at session/new). The real module writes the App's
-// ~/.zcode/v2/tasks-index.sqlite and must not be touched by tests.
-const mockUpsertCalls: Array<Record<string, unknown>> = [];
+// Record the tasks-index calls these tests assert (tombstone revival, renames,
+// durable title pins). The real module's writes are no-ops under the hermetic
+// HOME, so its other exports stay real.
 const mockReviveCalls: Array<Record<string, unknown>> = [];
 const mockRenames: Array<{ taskId: string; title: string }> = [];
 const mockTaskTitles = new Map<string, { title: string | null; overridden: boolean }>();
-vi.mock("../src/tasks-index.js", () => ({
+vi.mock("../src/tasks-index.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/tasks-index.js")>()),
   reviveTombstonesOnActivity: async (opts: Record<string, unknown>) => {
     mockReviveCalls.push(opts);
     return 0;
   },
-  upsertSessionTask: async (opts: Record<string, unknown>) => {
-    mockUpsertCalls.push(opts);
-    return true;
-  },
-  updateSessionTitle: async () => true,
   renameSessionTask: async (taskId: string, title: string) => {
     mockRenames.push({ taskId, title });
     return true;
@@ -98,7 +105,6 @@ vi.mock("../src/lazy-sessions.js", () => ({
 
 beforeEach(() => {
   mockStore.clear();
-  mockUpsertCalls.length = 0;
   mockReviveCalls.length = 0;
   mockRenames.length = 0;
   mockTaskTitles.clear();
@@ -201,7 +207,6 @@ describe("session/new lazy creation", () => {
     expect(resp.sessionId).toBeTruthy();
     expect(server.pendingSessions.get(resp.sessionId)).toMatchObject({ cwd: "/tmp/ws" });
     expect(server.resolveSid(resp.sessionId)).toBeUndefined();
-    expect(mockUpsertCalls).toHaveLength(0);
     // But the PROJECT-OPEN revival fires at session/new (ADR-0031 amendment):
     // opening a workspace cancels its project-delete hide so the /resume
     // picker is never empty — no backend, no materialization needed.
@@ -287,6 +292,9 @@ describe("ensureRealSession", () => {
     const { backend, calls } = fakeBackend();
     server.backend = backend;
 
+    // session/new alone seeded no App row — there was no backend to seed from.
+    expect(calls).toHaveLength(0);
+
     const sid = await ensureRealSession(server, resp.sessionId);
     expect(sid).toBe("sess_lazy_1");
     expect(server.resolveSid(resp.sessionId)).toBe(sid);
@@ -298,13 +306,19 @@ describe("ensureRealSession", () => {
       workspace: { workspacePath: "/tmp/ws", workspaceKey: "/tmp/ws" },
       mode: "yolo",
     });
-    expect(mockUpsertCalls).toHaveLength(1);
-    expect(mockUpsertCalls[0]).toMatchObject({ workspaceKey: "/tmp/ws", taskId: sid });
     // The project-open revival fired once at session/new; lazy
     // materialization does not fire it again.
     expect(mockReviveCalls).toEqual([
       { workspacePath: "/tmp/ws", probeGone: expect.any(Function) },
     ]);
+    // The App row is seeded at materialization from the create answer itself,
+    // at no extra backend call: the fact stream is only followed once a turn
+    // of this bridge has something to publish.
+    expect(
+      calls.filter(
+        (c) => c.method === "session/read" || c.method === "v4/conversation/subscribe",
+      ),
+    ).toHaveLength(0);
 
     // Idempotent: a second call reuses the mapping, no new create.
     await expect(ensureRealSession(server, resp.sessionId)).resolves.toBe(sid);
@@ -1250,4 +1264,78 @@ it("rejects an old generation create response without publishing its session or 
   await expect(creating).rejects.toThrow(/generation/i);
   expect(server.resolveSid(created.sessionId)).toBeUndefined();
   expect(server.modelAvailability.has("old")).toBe(false);
+});
+
+/**
+ * Where a session is created when the editor was opened on a subdirectory of
+ * a registered project: on the project root, so the desktop App can both list
+ * and open it (`project.session-lineage-invalid` otherwise), with the
+ * backend's directory then standing as THE session directory.
+ */
+describe("project placement at materialization", () => {
+  const DB_PATH = path.join(path.dirname(ZCODE_CREDS_PATH), "tasks-index.sqlite");
+  const PROJECT_ROOT = "/ws/bolo";
+  const SESSION_DIR = "/ws/bolo/magic-tv";
+  const { DatabaseSync } = createRequire(import.meta.url)(
+    "node:sqlite",
+  ) as typeof import("node:sqlite");
+
+  /** Register `root` as a project in the App's index — only the tables the placement reads. */
+  function registerProject(root: string): void {
+    mkdirSync(path.dirname(DB_PATH), { recursive: true });
+    const db = new DatabaseSync(DB_PATH);
+    db.exec(
+      "CREATE TABLE hosts (host_id TEXT PRIMARY KEY, kind TEXT NOT NULL);" +
+        "CREATE TABLE projects (project_id TEXT PRIMARY KEY, host_id TEXT NOT NULL, name TEXT NOT NULL," +
+        " deleted INTEGER NOT NULL DEFAULT 0);" +
+        "CREATE TABLE project_roots (project_id TEXT NOT NULL, root_path TEXT NOT NULL);",
+    );
+    db.exec("INSERT INTO hosts VALUES ('local', 'local')");
+    db.prepare("INSERT INTO projects VALUES ('proj-1', 'local', 'bolo', 0)").run();
+    db.prepare("INSERT INTO project_roots VALUES ('proj-1', ?)").run(root);
+    db.close();
+  }
+
+  afterEach(() => {
+    rmSync(DB_PATH, { force: true });
+  });
+
+  it("creates a subdirectory session on the project root and adopts that root as its directory", async () => {
+    registerProject(PROJECT_ROOT);
+    const server = new ZcodeAcpServer();
+    const resp = await newSession(server, newSessionParams(SESSION_DIR));
+    const { backend, calls } = fakeBackend();
+    server.backend = backend;
+
+    const sid = await ensureRealSession(server, resp.sessionId);
+
+    expect(sid).toBe("sess_lazy_1");
+    expect(calls.find((c) => c.method === "session/create")?.params).toMatchObject({
+      workspace: { workspacePath: PROJECT_ROOT, workspaceKey: PROJECT_ROOT },
+      additionalDirectories: [SESSION_DIR],
+    });
+    // Every reader of the session root — the App row included — keys off
+    // where the session lives, not off the directory the editor happened to
+    // be opened on; and the materialization costs no extra backend call.
+    expect(server.sessionCwds.get(resp.sessionId)).toBe(PROJECT_ROOT);
+    expect(
+      calls.filter(
+        (c) => c.method === "session/read" || c.method === "v4/conversation/subscribe",
+      ),
+    ).toHaveLength(0);
+  });
+
+  it("keeps serve mode on its pinned workspace even inside a registered project", async () => {
+    registerProject(path.dirname(process.cwd()));
+    const server = new ZcodeAcpServer({ serveMode: true });
+    const resp = await newSession(server, newSessionParams(SESSION_DIR));
+    const { backend, calls } = fakeBackend();
+    server.backend = backend;
+
+    await ensureRealSession(server, resp.sessionId);
+
+    const create = calls.find((c) => c.method === "session/create")?.params as Record<string, unknown>;
+    expect(create).toMatchObject({ workspace: { workspacePath: process.cwd() } });
+    expect(create).not.toHaveProperty("additionalDirectories");
+  });
 });

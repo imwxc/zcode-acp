@@ -43,6 +43,10 @@ export type ZcodeInbound = Partial<ZcodeRequest> &
 export interface ZcodeSessionInfo {
   sessionId: string;
   title?: string;
+  titleSource?: string;
+  mode?: string;
+  createdAt?: number;
+  updatedAt?: number;
   traceId?: string;
 }
 
@@ -212,6 +216,16 @@ export interface ZcodeProjection {
   turnCount?: number;
   /** Id of the turn the projection considers current, if any. */
   currentTurnId?: string;
+  /** Last turn failure, as the App's presentation row records it. */
+  lastError?: {
+    code?: string;
+    type?: string;
+    detail?: string;
+    attribution?: string;
+    message?: string;
+  };
+  /** Active goal, when the session runs one (`buildPresentationFromSnapshot`). */
+  target?: unknown;
 }
 
 // ---------- messages / history ----------
@@ -220,6 +234,8 @@ export interface ZcodeMessage {
   info: {
     id?: string;
     role: "user" | "assistant" | "system";
+    /** The model selection an assistant message ran on (the App's row model). */
+    model?: { providerId?: string; modelId?: string; options?: { reasoningLevel?: string } };
     /**
      * Harness semantics tag (newer backends). Identifies synthetic messages:
      * compact_summary (compaction product), system_reminder / todo_reminder /
@@ -258,8 +274,12 @@ export interface ZcodeMessagesResult {
 // ---------- read ----------
 
 export interface ZcodeReadResult {
+  /** The session header (same shape a create/resume snapshot carries). */
+  session?: ZcodeSessionInfo;
   projection?: ZcodeProjection;
   settings?: Record<string, unknown>;
+  /** Full (elided under `contentProfile: "index"`) message history. */
+  messages?: ZcodeMessage[];
   todos?: unknown[];
   todoGroups?: Array<{ entries?: unknown[]; todos?: unknown[] }>;
 }

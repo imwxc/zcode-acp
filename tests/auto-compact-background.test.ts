@@ -26,11 +26,6 @@ import type { ZcodeEvent } from "../src/backend/types.js";
 import { cancel, prompt } from "../src/handlers/session.js";
 import { ZcodeAcpServer } from "../src/server.js";
 
-vi.mock("../src/tasks-index.js", () => ({
-  upsertSessionTask: async () => true,
-  updateSessionTitle: async () => true,
-}));
-
 /** cx recording turnState payloads and agent_message_chunk texts. */
 function collectCx(): {
   cx: acp.AgentContext;

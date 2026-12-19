@@ -4,25 +4,30 @@
  * The ZCode App's session list reads from `~/.zcode/v2/tasks-index.sqlite`
  * (the `tasks` table), NOT from the CLI's `~/.zcode/cli/db/db.sqlite`. These
  * are independent stores — the App's Electron host maintains tasks-index; the
- * headless app-server (which we drive) writes only to cli/db. As a result,
- * every session created via ACP is invisible in the App's UI until the App
- * happens to reindex.
+ * headless app-server (which we drive) writes only to cli/db.
  *
- * This module bridges that gap by writing a tasks-index row directly after
- * session/create. The App picks it up on its next list refresh. INSERT OR
- * IGNORE avoids clobbering rows the App already manages.
+ * The App's own pipeline has two halves, and this module reproduces both:
+ *
+ *   - FACTS — the host subscribes to the backend's `sessions-index/<workspace>`
+ *     topic and mirrors each summary through `applyCliFacts`
+ *     (title/titleSource, createdAt/lastActivityAt, lastOutcome, parent, ...).
+ *     `applySessionFacts`/`applySessionDeleted` are that mirror's port; the
+ *     authoritative stream is fed in by app-session-mirror.ts.
+ *   - PRESENTATION — a snapshot read (`session/read`) yields the display
+ *     fields (`mode/model/thoughtLevel/lastError/target`) plus the message
+ *     text index; `applySessionPresentation` is `updateTaskPresentation`'s
+ *     port, and `recordCreatedSession` seeds a fresh session's row with the
+ *     values its create snapshot already carries.
  *
  * Best-effort side-channel: failures (locked DB, schema drift) are logged and
- * swallowed so they never break the session/create path.
+ * swallowed so they never break session traffic.
  */
 
 import { existsSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { readCredentialConfig } from "./config/bridge-accounts.js";
-import { DEFAULT_MODEL_ID } from "./config/options.js";
-import { log, warn, zcodeHomeDir, ZCODE_CREDS_PATH } from "./utils.js";
+import { warn, zcodeHomeDir, ZCODE_CREDS_PATH } from "./utils.js";
 
 // Precise DatabaseSync constructor type from @types/node, captured without a
 // runtime import (type position only). node:sqlite's API is prepared-statement
@@ -123,166 +128,680 @@ const LOCAL_HOST_ID = "local";
 const IDENTITY_ADMITTED_BIT = 8;
 
 /**
- * Run `work`, which touches the >= 4.x identity / `cli_*` mirror columns. A
- * pre-4.x index has none of them and lists by workspace_key alone, so "no such
- * column/table" is the expected miss there — quiet, not a warn.
+ * `handoff_pending` bit for a title override that has not yet been confirmed by
+ * the CLI (`writeRecord` raises it for an overridden title; `applyCliFacts`
+ * keeps the title while it is set and clears it once the backend echoes the
+ * same title with source `custom`).
  */
-function onApp4Schema(work: () => void): void {
-  try {
-    work();
-  } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e);
-    if (!/no such (column|table)/i.test(msg)) throw e;
-    log(`tasks-index: pre-4.x index, identity/mirror write skipped (${msg})`);
-  }
-}
+const TITLE_OVERRIDE_PENDING_BIT = 2;
+
+/** `handoff_pending` bit the App's `markCliOrphan` raises; `applyCliFacts`
+ *  clears it on every summary (the session is spoken for again). */
+const CLI_ORPHAN_BIT = 4;
+
+/** `handoff_pending` bit for a deletion the CLI has not confirmed;
+ *  `applyCliFacts` clears it once a deleted summary arrives. */
+const DELETE_HANDOFF_BIT = 1;
 
 /**
- * Give a row this bridge just inserted the identity the App's session list
- * keys on.
- *
- * The App (>= 4.x) lists a project's sessions with `cli_created_at IS NOT NULL`
- * and reads their title and time from the `cli_*` mirror columns — neither of
- * which the INSERT writes, so the row stays invisible. The App does complete
- * such rows itself (`initializeLegacyTaskIdentity`), but only at startup,
- * which is why a bridge session used to appear only after an App relaunch.
- *
- * This is that migration's statement verbatim, with its `uniqueRootProject`
- * lookup: a workspace that is not exactly one live project's root keeps
- * project_id NULL until the App binds that folder as a project. The
- * `host_id IS NULL` guard leaves rows the App owns untouched.
+ * `applyCliFacts`'s statement, run after the row exists (freshly written or
+ * not — the App runs it on both paths). Each `CASE` yields a mask: `~0` leaves
+ * the pending bits alone, a complemented constant clears that one bit.
  */
-function admitRow(
+const APPLY_SESSION_FACTS_SQL =
+  "UPDATE tasks SET " +
+  "cli_title = CASE WHEN cli_title_source = 'custom' AND ? <> 'custom' THEN cli_title ELSE ? END," +
+  "cli_title_source = CASE WHEN cli_title_source = 'custom' AND ? <> 'custom' THEN cli_title_source ELSE ? END," +
+  "cli_created_at = ?, cli_updated_at = max(coalesce(cli_updated_at, 0), ?)," +
+  "cli_last_outcome = coalesce(?, cli_last_outcome)," +
+  "cli_deleted = max(coalesce(cli_deleted, 0), ?)," +
+  `title = CASE WHEN (handoff_pending & ${TITLE_OVERRIDE_PENDING_BIT}) <> 0 THEN title` +
+  " WHEN cli_title_source = 'custom' AND ? <> 'custom' THEN cli_title ELSE ? END," +
+  `title_overridden = CASE WHEN (handoff_pending & ${TITLE_OVERRIDE_PENDING_BIT}) <> 0 THEN title_overridden` +
+  " WHEN ? = 'custom' OR cli_title_source = 'custom' THEN 1 ELSE 0 END," +
+  "updated_at = ?, created_at = ?, task_status = coalesce(?, task_status)," +
+  "deleted = max(deleted, ?)," +
+  `handoff_pending = (handoff_pending & ~${CLI_ORPHAN_BIT})` +
+  ` & CASE WHEN ? = 1 THEN ~${DELETE_HANDOFF_BIT} ELSE ~0 END` +
+  ` & CASE WHEN ? = title AND ? = 'custom' THEN ~${TITLE_OVERRIDE_PENDING_BIT} ELSE ~0 END ` +
+  "WHERE workspace_key = ? AND task_id = ?";
+
+/**
+ * Whether an error means the index predates the 4.x identity / `cli_*` mirror
+ * columns. A pre-4.x App lists by workspace_key alone, so the caller degrades
+ * to the base column set instead of failing the sync. SQLite words the two
+ * shapes differently (`no such column: x` on SELECT/UPDATE, `table tasks has
+ * no column named x` on INSERT), hence both arms.
+ */
+function isMissingMirrorSchema(e: unknown): boolean {
+  return /no such (column|table)|has no column named/i.test(
+    e instanceof Error ? e.message : String(e),
+  );
+}
+
+/** The App's `uniqueRootProject`: the id of the ONE live project whose root is
+ * exactly this path. Zero or several claimants leave the row unbound (the App
+ * binds the folder itself once the user makes it a project). */
+function uniqueRootProject(
   con: InstanceType<DatabaseSyncCtor>,
   workspacePath: string,
-  taskId: string,
-): void {
+): string | null {
   const owners = con
     .prepare(
       "SELECT p.project_id AS project_id FROM projects p JOIN project_roots r USING(project_id) " +
         "WHERE p.host_id = ? AND p.deleted = 0 AND r.root_path = ? LIMIT 2",
     )
     .all(LOCAL_HOST_ID, workspacePath) as Array<{ project_id: string }>;
-  const projectId = owners.length === 1 ? owners[0].project_id : null;
-  con
-    .prepare(
-      "UPDATE tasks SET host_id = ?, root_path = workspace_path, project_id = ?, " +
-        "cli_title = title, " +
-        "cli_title_source = CASE WHEN title_overridden = 1 THEN 'custom' ELSE 'default' END, " +
-        "cli_created_at = created_at, cli_updated_at = updated_at, " +
-        "cli_last_outcome = CASE WHEN task_status = 'error' THEN 'error' " +
-        "WHEN task_status = 'interrupted' THEN 'interrupted' " +
-        "WHEN task_status = 'completed' THEN 'completed' ELSE NULL END, " +
-        "cli_deleted = 0, " +
-        "handoff_pending = handoff_pending | ? | CASE WHEN deleted = 1 THEN 1 ELSE 0 END | " +
-        "CASE WHEN title_overridden = 1 THEN 2 ELSE 0 END " +
-        "WHERE workspace_key = ? AND task_id = ? AND host_id IS NULL",
-    )
-    .run(LOCAL_HOST_ID, projectId, IDENTITY_ADMITTED_BIT, workspacePath, taskId);
+  return owners.length === 1 ? owners[0].project_id : null;
 }
 
 /**
- * Read provider id + model ref from config.json.
- *
- * The App stores `model` as the full `providerKey/modelId` path (e.g.
- * `builtin:bigmodel-coding-plan/GLM-5.3`) — the provider map's KEY is the
- * provider id, not the short label. We mirror that format so App-side
- * filtering/grouping by model treats bridge-created rows identically.
- *
- * `providerId` stays the short label (`glm`) — that's what every row uses
- * regardless of source.
+ * The project a session belongs to when its own directory is a SUBDIRECTORY of
+ * a registered project root (a VSCode window opened on one repo inside a
+ * multi-repo project): the longest live root containing it. NULL when none
+ * contains it, or when the directory IS a root.
  */
-function resolveProviderModel(): { providerId: string; modelRef: string } {
+function enclosingProjectRoot(
+  con: InstanceType<DatabaseSyncCtor>,
+  dir: string,
+): string | null {
+  const roots = con
+    .prepare(
+      "SELECT r.root_path AS root FROM projects p JOIN project_roots r USING(project_id) " +
+        "WHERE p.host_id = ? AND p.deleted = 0",
+    )
+    .all(LOCAL_HOST_ID) as Array<{ root: unknown }>;
+  let best: string | null = null;
+  for (const row of roots) {
+    const root = typeof row.root === "string" ? row.root : "";
+    if (!root || root === "/") continue;
+    if (dir !== root && !dir.startsWith(root + path.sep)) continue;
+    if (!best || root.length > best.length) best = root;
+  }
+  return best === dir ? null : best;
+}
+
+/**
+ * Where a session STARTED in `dir` is created on the backend: its project
+ * root when `dir` is a subdirectory of a registered project, the directory
+ * itself otherwise — the directory riding along as an additional one.
+ *
+ * The App opens a row by asking the backend for `session/list {workspace:
+ * <row workspace_path>}`, and the backend answers only for a session whose
+ * `directory` IS that workspace (anything else is
+ * `project.session-lineage-invalid`); the App's own sessions always start at
+ * the project root, so creating on the root is what lets the App both list
+ * AND open an editor-driven one. This is the editor side's one added mapping,
+ * and it applies to creation only — a resume keeps the directory the session
+ * was persisted with.
+ *
+ * Returns the workspace to create in, plus the original directory (when it
+ * differs) and the root that path is the project for.
+ */
+export async function placementForSession(dir: string): Promise<{
+  workspace: string;
+  additionalDirectory?: string;
+  root: string;
+}> {
+  if (!existsSync(TASKS_INDEX_PATH)) return { workspace: dir, root: dir };
   try {
-    // Includes accounts saved by `zcode-acp setup`, so a bridge-only home
-    // names its plan instead of falling back to the default model.
-    const cfg = readCredentialConfig(ZCODE_CREDS_PATH) as {
-      provider?: Record<string, { enabled?: boolean; models?: Record<string, unknown> }>;
-    };
-    for (const [providerKey, p] of Object.entries(cfg.provider ?? {})) {
-      if (p?.enabled) {
-        const models = p.models ?? {};
-        const modelId = Object.keys(models)[0] ?? DEFAULT_MODEL_ID;
-        return { providerId: "glm", modelRef: `${providerKey}/${modelId}` };
-      }
+    const root = await withSqliteRetry((con) => enclosingProjectRoot(con, dir));
+    return root
+      ? { workspace: root, additionalDirectory: dir, root }
+      : { workspace: dir, root: dir };
+  } catch {
+    return { workspace: dir, root: dir };
+  }
+}
+
+/** One session fact row, in the App's `sessions-index` vocabulary. */
+export interface SessionFacts {
+  taskId: string;
+  /** The workspace the row lives under (the App's `workspace_key`). */
+  workspacePath: string;
+  /** The session's own directory when it differs from workspacePath. */
+  rootPath?: string;
+  title: string;
+  /** default | first_input | generated | custom */
+  titleSource?: string;
+  /** completed | interrupted | error */
+  lastOutcome?: string;
+  createdAt: number;
+  lastActivityAt: number;
+  parentSessionId?: string;
+  provider?: string;
+  deleted?: boolean;
+}
+
+/** The App's `readPresentation` fallback: a full row's meta fields derived from
+ * its columns, parsed meta_json layered first (corrupt bytes contribute
+ * nothing — the columns still do). */
+function readRowMeta(row: Record<string, unknown>): Record<string, unknown> {
+  let parsed: Record<string, unknown> = {};
+  try {
+    const value = JSON.parse(String(row.meta_json ?? "{}")) as unknown;
+    if (value && typeof value === "object" && !Array.isArray(value)) {
+      parsed = value as Record<string, unknown>;
     }
   } catch {
-    // fall through to defaults
+    parsed = {};
   }
-  return { providerId: "glm", modelRef: DEFAULT_MODEL_ID };
+  const lastOutcome = typeof row.cli_last_outcome === "string" ? row.cli_last_outcome : undefined;
+  const displayTitle =
+    Number(row.title_overridden) === 1 ? String(row.title ?? "") : String(row.cli_title ?? "");
+  return {
+    ...parsed,
+    taskId: String(row.task_id),
+    title: displayTitle,
+    workspacePath: String(row.workspace_path),
+    createdAt: Number(row.cli_created_at ?? 0),
+    updatedAt: Number(row.cli_updated_at ?? 0),
+    mode: String(row.mode ?? "default"),
+    ...(typeof row.model === "string" && row.model ? { model: row.model } : {}),
+    ...(typeof row.provider === "string" && row.provider ? { provider: row.provider } : {}),
+    ...(lastOutcome ? { status: lastOutcome === "error" ? "error" : "completed" } : {}),
+    ...(Number(row.title_overridden) === 1 || row.cli_title_source === "custom"
+      ? { titleOverridden: true }
+      : { titleOverridden: false }),
+  };
 }
 
 /**
- * Insert (or refresh) a row in tasks-index.sqlite so the App UI shows it.
- * Called after a successful session/create. Uses INSERT OR IGNORE so it never
- * overwrites a row the App is actively managing (e.g. user-renamed titles).
+ * `writeRecord`'s column set — the App's insert for one session fact row
+ * (identity from `admitTaskIdentity`, cli_* mirror from `applyCliFacts`, both
+ * folded in so a single statement leaves a fully listed row).
+ */
+function insertFactsRow(
+  con: InstanceType<DatabaseSyncCtor>,
+  facts: SessionFacts,
+  metaJson: string,
+): void {
+  const titleSource = facts.titleSource ?? "default";
+  // The App's `ingest` normalizes the stored status (interrupted reads as
+  // completed) for the insert; the UPDATE that follows on every path then
+  // stores the backend's raw value, as the App's own statement does.
+  const taskStatus = facts.lastOutcome
+    ? facts.lastOutcome === "error"
+      ? "error"
+      : "completed"
+    : null;
+  con
+    .prepare(
+      "INSERT INTO tasks (" +
+        " workspace_key, workspace_path, workspace_identity, task_id, title, task_status," +
+        " provider, mode, model, migration_source, forked_from_task_id, cron_automation_id," +
+        " off_peak_task_id, created_at, updated_at, unread_at, last_unread_at, pinned," +
+        " archived, deleted, title_overridden, searchable_text, meta_json," +
+        " host_id, root_path, project_id, handoff_pending, cli_title, cli_title_source," +
+        " cli_created_at, cli_updated_at, cli_last_outcome, cli_deleted" +
+        ") VALUES (?, ?, NULL, ?, ?, ?, ?, 'default', NULL, NULL, ?, NULL, NULL, ?, ?, NULL, 0, 0," +
+        " 0, ?, 0, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .run(
+      facts.workspacePath,
+      facts.workspacePath,
+      facts.taskId,
+      facts.title,
+      taskStatus,
+      facts.provider ?? "glm",
+      facts.parentSessionId ?? null,
+      facts.createdAt,
+      facts.lastActivityAt,
+      facts.deleted ? 1 : 0,
+      metaJson,
+      LOCAL_HOST_ID,
+      facts.rootPath ?? facts.workspacePath,
+      uniqueRootProject(con, facts.workspacePath),
+      IDENTITY_ADMITTED_BIT,
+      facts.title,
+      titleSource,
+      facts.createdAt,
+      facts.lastActivityAt,
+      facts.lastOutcome ?? null,
+      facts.deleted ? 1 : 0,
+    );
+}
+
+/**
+ * The pre-4.x column subset: an index without the identity/mirror columns
+ * still lists by workspace_key, so the row is written with the base columns
+ * and nothing else (see {@link isMissingMirrorSchema}).
+ */
+function insertLegacyRow(
+  con: InstanceType<DatabaseSyncCtor>,
+  facts: SessionFacts,
+  metaJson: string,
+): void {
+  con
+    .prepare(
+      "INSERT OR IGNORE INTO tasks " +
+        "(workspace_key, workspace_path, workspace_identity, task_id, title, task_status," +
+        " provider, mode, model, created_at, updated_at, unread_at, pinned, archived, deleted," +
+        " title_overridden, meta_json, searchable_text) " +
+        "VALUES (?, ?, NULL, ?, ?, ?, ?, 'default', NULL, ?, ?, NULL, 0, 0, ?, 0, ?, '')",
+    )
+    .run(
+      facts.workspacePath,
+      facts.workspacePath,
+      facts.taskId,
+      facts.title,
+      facts.lastOutcome ?? null,
+      facts.provider ?? "glm",
+      facts.createdAt,
+      facts.lastActivityAt,
+      facts.deleted ? 1 : 0,
+      metaJson,
+    );
+}
+
+/** Insert the fact row, degrading to the pre-4.x column set on an old index. */
+function insertSessionRow(
+  con: InstanceType<DatabaseSyncCtor>,
+  facts: SessionFacts,
+  metaJson: string,
+): void {
+  try {
+    insertFactsRow(con, facts, metaJson);
+  } catch (e) {
+    if (!isMissingMirrorSchema(e)) throw e;
+    insertLegacyRow(con, facts, metaJson);
+  }
+}
+
+/**
+ * Move a session's existing row to the workspace it is recorded under now.
+ * The App keys a row by `(workspace_key, task_id)` but also keeps
+ * `(host_id, task_id)` unique: a row first written under another workspace
+ * (an older bridge's placement, a session since moved in the backend store)
+ * would make the insert collide, and left there it keeps the App opening the
+ * session under the wrong path. A pre-identity row (`host_id` NULL) is taken
+ * along and given the identity the App's `admitTaskIdentity` would. Group
+ * membership is keyed by workspace too, so a moved row leaves its
+ * user-organized groups. False when there is no such row.
+ */
+function relocateRow(
+  con: InstanceType<DatabaseSyncCtor>,
+  target: { taskId: string; workspacePath: string; rootPath: string },
+): boolean {
+  const stale = (() => {
+    try {
+      return con
+        .prepare(
+          "SELECT workspace_key FROM tasks WHERE task_id = ? AND (host_id = ? OR host_id IS NULL) LIMIT 1",
+        )
+        .get(target.taskId, LOCAL_HOST_ID) as { workspace_key?: string } | undefined;
+    } catch (e) {
+      // A pre-4.x index has no identity columns, so its rows cannot be misplaced.
+      if (isMissingMirrorSchema(e)) return undefined;
+      throw e;
+    }
+  })();
+  const staleKey = stale?.workspace_key;
+  if (!staleKey || staleKey === target.workspacePath) return false;
+  con
+    .prepare(
+      "UPDATE tasks SET workspace_key = ?, workspace_path = ?, root_path = ?, project_id = ?," +
+        " host_id = ?, handoff_pending = handoff_pending | ?" +
+        " WHERE task_id = ? AND workspace_key = ?",
+    )
+    .run(
+      target.workspacePath,
+      target.workspacePath,
+      target.rootPath,
+      uniqueRootProject(con, target.workspacePath),
+      LOCAL_HOST_ID,
+      IDENTITY_ADMITTED_BIT,
+      target.taskId,
+      staleKey,
+    );
+  return true;
+}
+
+/** The legacy mirror of `applyCliFacts`'s UPDATE for a pre-4.x index. */
+function applyFactsLegacy(
+  con: InstanceType<DatabaseSyncCtor>,
+  facts: SessionFacts,
+  metaJson: string,
+): boolean {
+  const titleSource = facts.titleSource ?? "default";
+  const exists = con
+    .prepare("SELECT 1 FROM tasks WHERE workspace_key = ? AND task_id = ?")
+    .get(facts.workspacePath, facts.taskId);
+  if (!exists) {
+    insertLegacyRow(con, facts, metaJson);
+    return true;
+  }
+  const changes = Number(
+    con
+      .prepare(
+        "UPDATE tasks SET title = CASE WHEN title_overridden = 1 THEN title ELSE ? END," +
+          " title_overridden = CASE WHEN ? = 'custom' THEN 1 ELSE title_overridden END," +
+          " updated_at = ?, task_status = coalesce(?, task_status), deleted = max(deleted, ?)" +
+          " WHERE workspace_key = ? AND task_id = ?",
+      )
+      .run(
+        facts.title,
+        titleSource,
+        facts.lastActivityAt,
+        facts.lastOutcome ?? null,
+        facts.deleted ? 1 : 0,
+        facts.workspacePath,
+        facts.taskId,
+      ).changes,
+  );
+  return changes > 0;
+}
+
+/**
+ * Apply one authoritative session summary — the bridge's `ingest` +
+ * `applyCliFacts`. Missing rows are created (with identity + mirror); existing
+ * rows get the `cli_*` mirror, the title (user overrides win), the activity
+ * timestamps and the outcome, exactly like the App's own statement. `removed`
+ * summaries tombstone through {@link applySessionDeleted} instead.
+ */
+export async function applySessionFacts(facts: SessionFacts): Promise<boolean> {
+  if (!existsSync(TASKS_INDEX_PATH)) return false;
+  const titleSource = facts.titleSource ?? "default";
+  const meta: Record<string, unknown> = {
+    taskId: facts.taskId,
+    traceId: facts.taskId,
+    title: facts.title,
+    titleOverridden: false,
+    workspacePath: facts.workspacePath,
+    createdAt: facts.createdAt,
+    updatedAt: facts.lastActivityAt,
+    mode: "default",
+    provider: facts.provider ?? "glm",
+    ...(facts.parentSessionId ? { forkedFromTaskId: facts.parentSessionId } : {}),
+    ...(facts.lastOutcome
+      ? { status: facts.lastOutcome === "error" ? "error" : "completed" }
+      : {}),
+  };
+  const metaJson = JSON.stringify(meta);
+  try {
+    const result = await withSqliteRetry((con) => {
+      con.exec("BEGIN IMMEDIATE");
+      try {
+        const target = {
+          taskId: facts.taskId,
+          workspacePath: facts.workspacePath,
+          rootPath: facts.rootPath ?? facts.workspacePath,
+        };
+        const row = con
+          .prepare(
+            "SELECT task_id, created_at, cli_created_at FROM tasks WHERE workspace_key = ? AND task_id = ?",
+          )
+          .get(facts.workspacePath, facts.taskId) as Record<string, unknown> | undefined;
+        if (!row || (row.cli_created_at == null && Number(row.created_at) === 0)) {
+          // No row, or the App's still-unmaterialized reservation: the fact
+          // row replaces it. (The App's own `writeRecord` carries a
+          // reservation's rename/pin/archive over; this bridge never drives a
+          // session the App reserved but did not send, so there is none.)
+          if (row) {
+            con
+              .prepare("DELETE FROM tasks WHERE workspace_key = ? AND task_id = ?")
+              .run(facts.workspacePath, facts.taskId);
+          }
+          if (!relocateRow(con, target)) insertSessionRow(con, facts, metaJson);
+        }
+        // The App's own order — the row first, then this UPDATE on it, on a
+        // fresh row as much as an existing one: the insert's columns are only
+        // where the title, override, outcome and pending bits start.
+        con.prepare(APPLY_SESSION_FACTS_SQL).run(
+          titleSource,
+          facts.title,
+          titleSource,
+          titleSource,
+          facts.createdAt,
+          facts.lastActivityAt,
+          facts.lastOutcome ?? null,
+          facts.deleted ? 1 : 0,
+          titleSource,
+          facts.title,
+          titleSource,
+          facts.lastActivityAt,
+          facts.createdAt,
+          facts.lastOutcome ?? null,
+          facts.deleted ? 1 : 0,
+          facts.deleted ? 1 : 0,
+          facts.title,
+          titleSource,
+          facts.workspacePath,
+          facts.taskId,
+        );
+        con.exec("COMMIT");
+        return true;
+      } catch (e) {
+        if (con.isTransaction) con.exec("ROLLBACK");
+        throw e;
+      }
+    });
+    return result ?? false;
+  } catch (e) {
+    if (isMissingMirrorSchema(e)) {
+      // A pre-4.x index: the same summary through the base columns only.
+      try {
+        return (await withSqliteRetry((con) => applyFactsLegacy(con, facts, metaJson))) ?? false;
+      } catch (e2) {
+        warn(`tasks-index fact sync skipped: ${e2 instanceof Error ? e2.message : String(e2)}`);
+        return false;
+      }
+    }
+    warn(`tasks-index fact sync skipped: ${e instanceof Error ? e.message : String(e)}`);
+    return false;
+  }
+}
+
+/** The App's `applyCliDeletion`: a session the backend removed is tombstoned
+ * (deleted + cli_deleted), never physically dropped. */
+export async function applySessionDeleted(taskId: string): Promise<boolean> {
+  if (!existsSync(TASKS_INDEX_PATH)) return false;
+  try {
+    const result = await withSqliteRetry((con) => {
+      try {
+        return Number(
+          con
+            .prepare(
+              `UPDATE tasks SET cli_deleted = 1, deleted = 1, handoff_pending = handoff_pending & ~${DELETE_HANDOFF_BIT} ` +
+                "WHERE task_id = ?",
+            )
+            .run(taskId).changes,
+        );
+      } catch (e) {
+        if (!isMissingMirrorSchema(e)) throw e;
+        return Number(
+          con.prepare("UPDATE tasks SET deleted = 1 WHERE task_id = ?").run(taskId).changes,
+        );
+      }
+    });
+    return (result ?? 0) > 0;
+  } catch (e) {
+    warn(`tasks-index deletion sync skipped: ${e instanceof Error ? e.message : String(e)}`);
+    return false;
+  }
+}
+
+/** The App's display fields for one session — the snapshot-derived half of a
+ * row (`buildPresentationFromSnapshot`). */
+export interface SessionPresentation {
+  mode?: string;
+  model?: string;
+  thoughtLevel?: string;
+  lastError?: { code?: string; detail?: string; attribution?: string; message?: string };
+  target?: unknown;
+}
+
+/**
+ * The row write half of `updateTaskPresentation`: merge display fields into
+ * meta_json, the mode/model columns and (optionally) searchable_text. Runs on
+ * the caller's connection/transaction; false when the row is missing.
+ */
+function writePresentation(
+  con: InstanceType<DatabaseSyncCtor>,
+  target: { taskId: string; workspacePath: string },
+  presentation: SessionPresentation,
+  searchableText?: string,
+): boolean {
+  const row = con
+    .prepare("SELECT * FROM tasks WHERE workspace_key = ? AND task_id = ?")
+    .get(target.workspacePath, target.taskId) as Record<string, unknown> | undefined;
+  if (!row) return false;
+  const search = searchableText?.trim().slice(0, SEARCHABLE_TEXT_MAX_CHARS);
+  const merged: Record<string, unknown> = { ...readRowMeta(row), ...presentation };
+  const baseArgs = [
+    String(merged.mode ?? "default"),
+    typeof merged.model === "string" ? merged.model : null,
+    JSON.stringify(merged),
+    search ?? null,
+  ] as const;
+  try {
+    con
+      .prepare(
+        "UPDATE tasks SET mode = ?, model = ?, migration_source = ?, cron_automation_id = ?," +
+          " off_peak_task_id = ?, meta_json = ?, searchable_text = coalesce(?, searchable_text)" +
+          " WHERE workspace_key = ? AND task_id = ?",
+      )
+      .run(
+        baseArgs[0],
+        baseArgs[1],
+        typeof merged.migrationSource === "string" ? merged.migrationSource : null,
+        typeof merged.cronAutomationId === "string" ? merged.cronAutomationId : null,
+        typeof merged.offPeakTaskId === "string" ? merged.offPeakTaskId : null,
+        baseArgs[2],
+        baseArgs[3],
+        target.workspacePath,
+        target.taskId,
+      );
+  } catch (e) {
+    // A pre-4.x index has the base columns only (see isMissingMirrorSchema).
+    if (!isMissingMirrorSchema(e)) throw e;
+    con
+      .prepare(
+        "UPDATE tasks SET mode = ?, model = ?, meta_json = ?," +
+          " searchable_text = coalesce(?, searchable_text)" +
+          " WHERE workspace_key = ? AND task_id = ?",
+      )
+      .run(
+        baseArgs[0],
+        baseArgs[1],
+        baseArgs[2],
+        baseArgs[3],
+        target.workspacePath,
+        target.taskId,
+      );
+  }
+  return true;
+}
+
+/**
+ * The App's `updateTaskPresentation`: merge display fields into the row's
+ * meta_json and its mode/model columns, and refresh `searchable_text` when the
+ * caller has a fresh message-text index. Missing rows are left alone (upstream
+ * returns null — the facts path owns row creation).
+ */
+export async function applySessionPresentation(
+  target: { taskId: string; workspacePath: string },
+  presentation: SessionPresentation,
+  searchableText?: string,
+): Promise<boolean> {
+  if (!existsSync(TASKS_INDEX_PATH)) return false;
+  try {
+    const result = await withSqliteRetry((con) => {
+      con.exec("BEGIN IMMEDIATE");
+      try {
+        const written = writePresentation(con, target, presentation, searchableText);
+        con.exec("COMMIT");
+        return written;
+      } catch (e) {
+        if (con.isTransaction) con.exec("ROLLBACK");
+        throw e;
+      }
+    });
+    return result ?? false;
+  } catch (e) {
+    warn(`tasks-index presentation sync skipped: ${e instanceof Error ? e.message : String(e)}`);
+    return false;
+  }
+}
+
+/** The App's searchable-text cap (`buildSearchableTextFromSnapshot`). */
+export const SEARCHABLE_TEXT_MAX_CHARS = 200_000;
+
+/**
+ * Seed or refresh the row of a session this bridge just materialized —
+ * created, loaded, resumed or forked — mirroring the App's create path: the
+ * display fields come from the materialization read (mode, model selection,
+ * thought level) and a missing row is filled with the session's own creation
+ * values, so the row lists immediately instead of waiting for its first
+ * turn's summary. Later facts and presentations maintain it.
  *
  * Returns true if written, false on failure (logged, never thrown).
  */
-export async function upsertSessionTask(opts: {
-  workspaceKey: string;
+export async function recordCreatedSession(session: {
   taskId: string;
-  title: string;
+  workspacePath: string;
+  rootPath?: string;
+  title?: string;
+  titleSource?: string;
   traceId?: string;
+  createdAt: number;
+  updatedAt: number;
+  mode?: string;
   model?: string;
-  status?: string;
+  thoughtLevel?: string;
 }): Promise<boolean> {
   if (!existsSync(TASKS_INDEX_PATH)) return false; // App never installed → no index.
-  const nowMs = Date.now();
-  const { providerId, modelRef } = resolveProviderModel();
-  const model = opts.model ?? modelRef;
-  const status = opts.status ?? "completed";
-  const meta = {
-    taskId: opts.taskId,
-    traceId: opts.traceId ?? opts.taskId,
-    title: opts.title,
+  const metaJson = JSON.stringify({
+    taskId: session.taskId,
+    traceId: session.traceId ?? session.taskId,
+    title: session.title ?? "",
     titleOverridden: false,
-    workspacePath: opts.workspaceKey,
-    createdAt: nowMs,
-    updatedAt: nowMs,
-    mode: "build",
-    model,
-    provider: providerId,
-    status,
-    target: null,
+    workspacePath: session.workspacePath,
+    createdAt: session.createdAt,
+    updatedAt: session.updatedAt,
+    mode: session.mode,
+    provider: "glm",
+  });
+  const target = { taskId: session.taskId, workspacePath: session.workspacePath };
+  const presentation: SessionPresentation = {
+    mode: session.mode,
+    ...(session.model ? { model: session.model } : {}),
+    ...(session.thoughtLevel ? { thoughtLevel: session.thoughtLevel } : {}),
   };
-  let metaJson: string;
-  try {
-    metaJson = JSON.stringify(meta);
-  } catch {
-    return false;
-  }
-  // withSqliteRetry handles SQLITE_BUSY contention with the App's Electron
-  // host. Visible failure: a missing App-UI row is user-perceivable, so warn()
-  // (stderr, always emitted) rather than the quiet log() default.
   try {
     const result = await withSqliteRetry((con) => {
-      con
-        .prepare(
-          "INSERT OR IGNORE INTO tasks " +
-            "(workspace_key, workspace_path, workspace_identity, task_id, " +
-            " title, task_status, provider, mode, model, " +
-            " created_at, updated_at, unread_at, pinned, archived, deleted, " +
-            " title_overridden, meta_json, searchable_text) " +
-            "VALUES (?, ?, NULL, ?, ?, ?, ?, 'build', ?, ?, ?, NULL, 0, 0, 0, 0, ?, ?)",
-        )
-        .run(
-          opts.workspaceKey,
-          opts.workspaceKey,
-          opts.taskId,
-          opts.title,
-          status,
-          providerId,
-          model,
-          nowMs,
-          nowMs,
-          metaJson,
-          opts.title,
-        );
-      // INSERT OR IGNORE left an App-owned row alone, and admitRow's
-      // host_id guard skips it again — retry-safe on SQLITE_BUSY.
-      onApp4Schema(() => admitRow(con, opts.workspaceKey, opts.taskId));
-      return true;
+      con.exec("BEGIN IMMEDIATE");
+      try {
+        const existing = con
+          .prepare("SELECT 1 FROM tasks WHERE workspace_key = ? AND task_id = ?")
+          .get(target.workspacePath, target.taskId);
+        if (!existing) {
+          if (!relocateRow(con, { ...target, rootPath: session.rootPath ?? session.workspacePath })) {
+            insertSessionRow(
+              con,
+              {
+                taskId: session.taskId,
+                workspacePath: session.workspacePath,
+                rootPath: session.rootPath,
+                title: session.title ?? "",
+                titleSource: session.titleSource ?? "default",
+                createdAt: session.createdAt,
+                lastActivityAt: session.updatedAt,
+              },
+              metaJson,
+            );
+          }
+          // The App writes the display fields from its create snapshot right
+          // after the reservation, not as part of the facts — on a row moved
+          // here too, which only carried what its older placement knew.
+          writePresentation(con, target, presentation);
+        }
+        con.exec("COMMIT");
+        return true;
+      } catch (e) {
+        if (con.isTransaction) con.exec("ROLLBACK");
+        throw e;
+      }
     });
     return result ?? false;
   } catch (e) {
@@ -294,8 +813,12 @@ export async function upsertSessionTask(opts: {
 /**
  * User-driven rename (remote rename endpoint): pins the title with
  * title_overridden=1 — the same marker the App's own rename flow sets — so no
- * later automatic write can touch it. Best-effort: returns false when the row
- * is missing or the index is unavailable.
+ * later automatic write can touch it. The App's `writeRecord` additionally
+ * raises `handoff_pending` bit 2 for an overridden title; that bit is what its
+ * `applyCliFacts` honors to KEEP the title until the backend reports the same
+ * title with source `custom` (the rename command's own echo) — raised here for
+ * the same window. Best-effort: returns false when the row is missing or the
+ * index is unavailable.
  */
 export async function renameSessionTask(taskId: string, title: string): Promise<boolean> {
   if (!existsSync(TASKS_INDEX_PATH)) return false;
@@ -325,150 +848,20 @@ export async function renameSessionTask(taskId: string, title: string): Promise<
           "UPDATE tasks SET title=?, title_overridden=1, updated_at=?, meta_json=? WHERE task_id=?",
         )
         .run(trimmed, Date.now(), metaJson, taskId);
+      try {
+        con
+          .prepare(
+            "UPDATE tasks SET handoff_pending = handoff_pending | ? WHERE task_id = ?",
+          )
+          .run(TITLE_OVERRIDE_PENDING_BIT, taskId);
+      } catch (e) {
+        if (!isMissingMirrorSchema(e)) throw e;
+      }
       return true;
     });
     return result ?? false;
   } catch (e) {
     warn(`tasks-index rename skipped: ${e instanceof Error ? e.message : String(e)}`);
-    return false;
-  }
-}
-
-/**
- * Update a session's title + searchable_text after the first turn.
- *
- * session/create leaves title empty; once the first prompt completes, set a
- * meaningful title. Respects title_overridden: if the user already renamed in
- * the App, their title wins (but searchable_text is still refreshed — it's not
- * user-controlled).
- *
- * `searchableText` feeds the App's full-text search (the App builds it via
- * `buildSearchableTextFromMessages`: each message's content trimmed + joined
- * by newlines, capped at 200k chars). We pass the first user prompt here; the
- * App later overwrites it with the full conversation when it reindexes, but
- * having it non-empty from the start means the row shows up in search and
- * matches the shape of App-created rows.
- */
-export async function updateSessionTitle(
-  taskId: string,
-  title: string,
-  searchableText?: string,
-): Promise<boolean> {
-  if (!existsSync(TASKS_INDEX_PATH) || !title) return false;
-  const trimmed = title.trim().slice(0, 80);
-  if (!trimmed) return false;
-  // Cap searchable_text at the App's limit (aD = 2e5 = 200000 chars).
-  const search = (searchableText ?? trimmed).trim().slice(0, 200_000);
-  // Title updates also write to tasks-index.sqlite and are equally exposed to
-  // SQLITE_BUSY contention with the App's Electron host — go through the same
-  // withSqliteRetry path as upsertSessionTask for consistent retry behaviour.
-  try {
-    const result = await withSqliteRetry((con) => {
-      const row = con
-        .prepare("SELECT deleted, title_overridden, meta_json FROM tasks WHERE task_id=?")
-        .get(taskId) as
-        { deleted: number; title_overridden: number; meta_json: string } | undefined;
-      if (!row || row.deleted === 1) return false;
-
-      if (row.title_overridden === 1) {
-        // User renamed manually → the displayed title (title column AND
-        // meta_json.title — the App may read either) must stay untouched;
-        // only refresh searchable_text so search stays useful.
-        con
-          .prepare("UPDATE tasks SET updated_at=?, searchable_text=? WHERE task_id=?")
-          .run(Date.now(), search, taskId);
-        return true;
-      }
-
-      // The ZCode App reads title from meta_json first (falling back to the
-      // title column only when meta_json fails to parse). If we update only the
-      // column, the App keeps showing the stale meta_json title (empty at create
-      // time). So patch meta_json.title as well.
-      let metaJson: string;
-      try {
-        const meta = JSON.parse(row.meta_json ?? "{}") as Record<string, unknown>;
-        meta["title"] = trimmed;
-        metaJson = JSON.stringify(meta);
-      } catch {
-        // meta_json corrupt/unparseable — the App will fall back to the title
-        // column anyway, so skip the meta_json write rather than guessing.
-        metaJson = row.meta_json ?? "{}";
-      }
-      con
-        .prepare(
-          "UPDATE tasks SET title=?, updated_at=?, searchable_text=?, meta_json=? " +
-            "WHERE task_id=? AND title_overridden=0",
-        )
-        .run(trimmed, Date.now(), search, metaJson, taskId);
-      // The App's list shows cli_title (the title column only once the user
-      // renamed), so the mirror must move with the title or the row keeps the
-      // stale one.
-      onApp4Schema(() => {
-        con
-          .prepare(
-            "UPDATE tasks SET cli_title=? WHERE task_id=? AND title_overridden=0 AND deleted=0",
-          )
-          .run(trimmed, taskId);
-      });
-      return true;
-    });
-    return result ?? false;
-  } catch (e) {
-    warn(`tasks-index title update skipped: ${e instanceof Error ? e.message : String(e)}`);
-    return false;
-  }
-}
-
-/** How a finished backend turn lands in the App's `task_status` / `cli_last_outcome`. */
-export type TaskOutcome = "completed" | "interrupted" | "error";
-
-/**
- * Mark a session active-now after one of its turns ended. The App's list
- * orders rows by cli_updated_at and shows their status and time from meta_json,
- * so a turn run through this bridge must move all of them or the row freezes
- * at whatever its first turn left. `interrupted` deliberately stays out of
- * meta_json: its status enum is running/completed/error, and the App itself
- * records an interrupted turn in the columns only.
- *
- * No-op for a session with no row or a deleted one. An unparsable meta_json
- * keeps its stored bytes — the columns still move.
- */
-export async function touchSessionTask(taskId: string, outcome: TaskOutcome): Promise<boolean> {
-  if (!existsSync(TASKS_INDEX_PATH)) return false;
-  const nowMs = Date.now();
-  try {
-    const result = await withSqliteRetry((con) => {
-      const row = con
-        .prepare("SELECT deleted, meta_json FROM tasks WHERE task_id=?")
-        .get(taskId) as { deleted: number; meta_json: string } | undefined;
-      if (!row || row.deleted === 1) return false;
-      let metaJson: string;
-      try {
-        const meta = JSON.parse(row.meta_json ?? "{}") as Record<string, unknown>;
-        meta["updatedAt"] = nowMs;
-        if (outcome !== "interrupted") meta["status"] = outcome;
-        metaJson = JSON.stringify(meta);
-      } catch {
-        metaJson = row.meta_json ?? "{}";
-      }
-      con
-        .prepare(
-          "UPDATE tasks SET updated_at=?, task_status=?, meta_json=? WHERE task_id=? AND deleted=0",
-        )
-        .run(nowMs, outcome, metaJson, taskId);
-      onApp4Schema(() => {
-        con
-          .prepare(
-            "UPDATE tasks SET cli_updated_at=max(coalesce(cli_updated_at,0),?), cli_last_outcome=? " +
-              "WHERE task_id=? AND deleted=0",
-          )
-          .run(nowMs, outcome, taskId);
-      });
-      return true;
-    });
-    return result ?? false;
-  } catch (e) {
-    warn(`tasks-index touch skipped: ${e instanceof Error ? e.message : String(e)}`);
     return false;
   }
 }
@@ -494,7 +887,6 @@ export async function softDeleteTask(opts: {
 }): Promise<boolean> {
   if (!existsSync(TASKS_INDEX_PATH)) return false;
   const nowMs = Date.now();
-  const { providerId, modelRef } = resolveProviderModel();
   const title = (opts.title ?? "").trim().slice(0, 80) || "deleted session";
   const meta = {
     taskId: opts.taskId,
@@ -504,9 +896,8 @@ export async function softDeleteTask(opts: {
     workspacePath: opts.workspacePath,
     createdAt: nowMs,
     updatedAt: nowMs,
-    mode: "build",
-    model: modelRef,
-    provider: providerId,
+    mode: "default",
+    provider: "glm",
     status: "completed",
     target: null,
   };
@@ -531,15 +922,13 @@ export async function softDeleteTask(opts: {
               " title, task_status, provider, mode, model, " +
               " created_at, updated_at, unread_at, pinned, archived, deleted, " +
               " title_overridden, meta_json, searchable_text) " +
-              "VALUES (?, ?, NULL, ?, ?, 'completed', ?, 'build', ?, ?, ?, NULL, 0, 0, 1, 0, ?, ?)",
+              "VALUES (?, ?, NULL, ?, ?, 'completed', 'glm', 'default', NULL, ?, ?, NULL, 0, 0, 1, 0, ?, ?)",
           )
           .run(
             opts.workspacePath,
             opts.workspacePath,
             opts.taskId,
             title,
-            providerId,
-            modelRef,
             nowMs,
             nowMs,
             metaJson,

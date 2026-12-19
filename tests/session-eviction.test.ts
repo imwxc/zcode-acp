@@ -32,9 +32,8 @@ import { BACKEND_RESIDENT_TTL_MS, ZcodeAcpServer } from "../src/server.js";
 import { ZCODE_CREDS_PATH } from "../src/utils.js";
 
 const retireMock = vi.hoisted(() => ({ calls: [] as string[][] }));
-vi.mock("../src/tasks-index.js", () => ({
-  upsertSessionTask: async () => true,
-  updateSessionTitle: async () => true,
+vi.mock("../src/tasks-index.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/tasks-index.js")>()),
   retireTasks: async (ids: string[]) => {
     retireMock.calls.push(ids);
     return ids.length;

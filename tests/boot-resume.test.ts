@@ -16,11 +16,6 @@ import { consumeBootResumeTarget, newSession } from "../src/handlers/session.js"
 import { BOOT_RESUME_TRIGGER, prompt } from "../src/handlers/session.js";
 import { ZcodeAcpServer } from "../src/server.js";
 
-vi.mock("../src/tasks-index.js", () => ({
-  upsertSessionTask: async () => true,
-  updateSessionTitle: async () => true,
-}));
-
 /** Fake backend recording RPCs; session/resume + messages answer minimally. */
 function fakeBackend(history: ZcodeMessage[] = []): {
   backend: ZcodeBackend;

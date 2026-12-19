@@ -40,11 +40,6 @@ vi.mock("../src/config/initial-model-catalog.js", () => ({
   probeInitialModelCatalog: async () => null,
 }));
 
-vi.mock("../src/tasks-index.js", () => ({
-  reviveTombstonesOnActivity: async () => 0,
-  upsertSessionTask: async () => true,
-}));
-
 const {
   buildConfigOptions,
   buildProviderMeta,

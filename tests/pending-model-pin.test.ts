@@ -31,16 +31,6 @@ vi.mock("../src/config/initial-model-catalog.js", () => ({
   probeInitialModelCatalog: async () => null,
 }));
 
-// The real module writes the App's ~/.zcode/v2/tasks-index.sqlite.
-vi.mock("../src/tasks-index.js", () => ({
-  reviveTombstonesOnActivity: async () => 0,
-  upsertSessionTask: async () => true,
-  updateSessionTitle: async () => true,
-  renameSessionTask: async () => true,
-  readTaskTitle: async () => null,
-  overriddenTaskTitles: async () => new Map(),
-}));
-
 /**
  * Config.json fixture: a custom provider FIRST (so `loadAllModels()[0]` is
  * `custom-first\first-model`, exactly the value the pending menu advertises),

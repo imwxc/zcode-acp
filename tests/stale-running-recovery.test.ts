@@ -21,11 +21,6 @@ import "../src/handlers/slash.js";
 import { prompt } from "../src/handlers/session.js";
 import { ZcodeAcpServer } from "../src/server.js";
 
-vi.mock("../src/tasks-index.js", () => ({
-  upsertSessionTask: async () => true,
-  updateSessionTitle: async () => true,
-}));
-
 interface StaleBackendControl {
   backend: ZcodeBackend;
   emit: (event: ZcodeEvent) => void;

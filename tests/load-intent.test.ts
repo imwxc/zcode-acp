@@ -11,7 +11,7 @@
 import type * as acp from "@agentclientprotocol/sdk/unstable";
 import { rmSync } from "node:fs";
 import path from "node:path";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 
 import type { ZcodeBackend } from "../src/backend/client.js";
 import { isClosedSessionId, recordClosedSessionIds } from "../src/closed-sessions.js";
@@ -19,11 +19,6 @@ import { readLoadIntent } from "../src/handlers/replay.js";
 import { loadSession } from "../src/handlers/session.js";
 import { ZcodeAcpServer } from "../src/server.js";
 import { zcodeHomeDir } from "../src/utils.js";
-
-vi.mock("../src/tasks-index.js", () => ({
-  upsertSessionTask: async () => true,
-  updateSessionTitle: async () => true,
-}));
 
 function fakeBackend(): ZcodeBackend {
   return {

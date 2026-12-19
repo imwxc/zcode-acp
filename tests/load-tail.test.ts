@@ -4,9 +4,9 @@
  * load_earlier pages backwards with the cursor; expired cursors and
  * unregistered sessions error.
  *
- * Mock layout mirrors tests/session-lazy.test.ts (tasks-index and the durable
- * alias store are mocked away from real disk; the fake backend serves
- * configurable session/messages).
+ * Mock layout mirrors tests/session-lazy.test.ts (the durable alias store is
+ * mocked away from real disk; the fake backend serves configurable
+ * session/messages).
  */
 
 import type * as acp from "@agentclientprotocol/sdk/unstable";
@@ -17,11 +17,6 @@ import type { ZcodeMessage } from "../src/backend/types.js";
 import { loadSession } from "../src/handlers/session.js";
 import { fetchMessages, loadEarlier } from "../src/handlers/replay.js";
 import { ZcodeAcpServer } from "../src/server.js";
-
-vi.mock("../src/tasks-index.js", () => ({
-  upsertSessionTask: async () => true,
-  updateSessionTitle: async () => true,
-}));
 
 vi.mock("../src/lazy-sessions.js", () => ({
   rememberLazySession: () => {},

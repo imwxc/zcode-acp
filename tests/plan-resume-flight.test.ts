@@ -22,11 +22,6 @@ import { ZcodeAcpServer } from "../src/server.js";
 import { ingestV4Frame, resetV4TrackerForTests } from "../src/v2/queue.js";
 import { connect, connectV2, faces, type TestClient } from "./v2-helpers.js";
 
-vi.mock("../src/tasks-index.js", () => ({
-  upsertSessionTask: async () => true,
-  updateSessionTitle: async () => true,
-}));
-
 vi.mock("../src/lazy-sessions.js", () => ({
   rememberLazySession: () => {},
   recordMaterializedSession: () => {},

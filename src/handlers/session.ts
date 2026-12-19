@@ -149,6 +149,8 @@ import { submitV4Prompt, type V4PromptSend } from "../v2/commands.js";
 import { isAdoptableTurnStarted, runOrphanTurn } from "../v2/orphan.js";
 import { nudgeV4QueueDrain, refreshV4Conversation } from "../v2/queue.js";
 import { offerPromptSuggestions } from "../v2/tools.js";
+import { noteCreatedSession, type MaterializationSnapshot } from "../app-session-mirror.js";
+import { placementForSession } from "../tasks-index.js";
 import { faceOf } from "../remote/client-handle.js";
 
 /**
@@ -1299,8 +1301,18 @@ export async function ensureRealSession(
     // that declares its own server (paseo) silently dropped every
     // user-configured one. The union below adds them back; a same-name clash
     // goes to the client entry.
+    // A session started in a project subdirectory is created on the PROJECT
+    // ROOT, the directory riding along as an additional one: the App opens a
+    // row by asking the backend for `session/list {workspace: <row path>}`,
+    // which only answers for a session whose directory IS that path (anything
+    // else is `project.session-lineage-invalid`). Serve mode keeps its pinned
+    // workspace — its resume guard compares against process.cwd().
+    const rebased = server.serveMode ? undefined : await placementForSession(pending.cwd);
     const createParams: Record<string, unknown> = {
-      workspace: workspaceFor(pending.cwd),
+      workspace: workspaceFor(rebased?.workspace ?? pending.cwd),
+      ...(rebased?.additionalDirectory
+        ? { additionalDirectories: [rebased.additionalDirectory] }
+        : {}),
       // The initial mode comes from the user config (session.mode) or
       // ZCODE_ACP_MODE; the default stays "yolo" (unrestricted), which is
       // what the bridge always used.
@@ -1379,6 +1391,11 @@ export async function ensureRealSession(
 
     server.pendingSessions.delete(acpSid);
     server.registerSession(acpSid, sid);
+    // The backend's record is the session-root authority (as on resume/load):
+    // a session rebased onto its project root lives there, so every reader of
+    // the session root — the App mirror's row placement included — must agree.
+    const createdWs = workspaceFromResumeResult(result) ?? rebased?.workspace;
+    if (createdWs && !server.serveMode) server.sessionCwds.set(acpSid, createdWs);
     // A create that accepted "plan" can echo its underlying "build" mode.
     // Compatibility retries can also omit the original creation mode.
     const settings = settingsFromResult(result);
@@ -1478,15 +1495,13 @@ export async function ensureRealSession(
     // pending gate; the create above settled it — re-send for this session.
     resendMenuAfterGateSettled(server, acpSid);
 
-    // Sync to the App's tasks-index.sqlite so the App UI shows this session.
-    // Best-effort; failures are logged inside upsertSessionTask and swallowed.
-    const { upsertSessionTask } = await import("../tasks-index.js");
-    void upsertSessionTask({
-      workspaceKey: pending.cwd,
-      taskId: sid,
-      title: session.title ?? "",
-      traceId: session.traceId,
-    });
+    // Seed the App's tasks-index row and start the workspace's fact stream:
+    // the row carries the create answer's own settings (mode/model/
+    // thoughtLevel), and the index subscription keeps title/outcome/activity
+    // authoritative from here on. The editor's directory rides along as the
+    // row's root_path when the session was rebased above it. Best-effort;
+    // failures are logged inside the mirror.
+    void noteCreatedSession(server, acpSid, sid, { editorDir: pending.cwd, snapshot: result });
     // A rename made while this was still a placeholder (no backend id) could
     // only pin in memory — re-run the shared core now that the session exists
     // so the backend (v4 renameSession, titleSource=custom) and tasks-index
@@ -1912,6 +1927,14 @@ export async function resumeSession(
   log(`session/resume -> ${zcodeSid}`);
   await server.ensureBackgroundListener(zcodeSid, { subscribe: true });
   await adoptStoredTitle(server, acpSid, zcodeSid);
+  // Resumed for an editor: same App-row seeding + fact-stream subscription as
+  // a load (a session without a row otherwise lists nowhere). A session
+  // already live in this backend answered no resume — nothing new to seed.
+  if (resumeResult) {
+    void noteCreatedSession(server, acpSid, zcodeSid, {
+      snapshot: resumeResult as MaterializationSnapshot,
+    });
+  }
   // Martty's /resume rides session/resume (no history by ACP design) and only
   // folds updates addressed to a session id it has already adopted — i.e.
   // delivered AFTER the resume response (pre-response updates are dropped;
@@ -2102,6 +2125,11 @@ export async function resumeIntoSession(
     recordMaterializedSession(acpSid, zcodeTarget, finalCwd);
     await server.ensureBackgroundListener(zcodeTarget, { subscribe: true });
     await adoptStoredTitle(server, acpSid, zcodeTarget);
+    // An adopted conversation is driven from this editor now: same App-row
+    // seeding and fact-stream subscription as a load.
+    void noteCreatedSession(server, acpSid, zcodeTarget, {
+      snapshot: outcome.result as MaterializationSnapshot,
+    });
   } catch (e) {
     warn(`/resume: adopting ${zcodeTarget} failed (${e instanceof Error ? e.message : String(e)})`);
     return { ok: false, error: messages().slashResumeFailed };
@@ -2424,6 +2452,15 @@ export async function loadSession(
   log(`session/load → ${zcodeSid}`);
   await server.ensureBackgroundListener(zcodeSid, { subscribe: true });
   await adoptStoredTitle(server, acpSid, zcodeSid);
+  // A loaded session is driven from an editor now: make sure the App's row
+  // exists and its fact stream is live (a conversation created by another
+  // process/older bridge otherwise never appears in the App's list). A
+  // session already live in this backend answered no resume — nothing to seed.
+  if (resumeResult) {
+    void noteCreatedSession(server, acpSid, zcodeSid, {
+      snapshot: resumeResult as MaterializationSnapshot,
+    });
+  }
 
   // Goal-loop restart recovery (ADR-0022 §6): surface a recovery hint at most
   // once per bridge process per session — never auto-resume a spend-incurring
@@ -3711,8 +3748,9 @@ async function runPrompt(
     server.sessionTitles.set(params.sessionId, title);
     server.touchSessionSummary(params.sessionId, title);
     refreshTerminalTabTitle(server, params.sessionId);
-    const { updateSessionTitle } = await import("../tasks-index.js");
-    void updateSessionTitle(zcodeSid, title, text);
+    // The App's row title comes from the backend's authoritative
+    // `sessions-index` summary (first_input right away, the LLM title later) —
+    // no editor-side title write here.
     void sendSessionUpdate(cx, params.sessionId, {
       sessionUpdate: "session_info_update",
       title,

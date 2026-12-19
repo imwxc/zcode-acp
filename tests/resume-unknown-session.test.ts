@@ -13,19 +13,12 @@
  */
 
 import type * as acp from "@agentclientprotocol/sdk/unstable";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 
 import type { ZcodeBackend } from "../src/backend/client.js";
 import { loadSession, resumeSession } from "../src/handlers/session.js";
 import { recordMaterializedSession, rememberLazySession } from "../src/lazy-sessions.js";
 import { ZcodeAcpServer } from "../src/server.js";
-
-vi.mock("../src/tasks-index.js", () => ({
-  upsertSessionTask: async () => true,
-  updateSessionTitle: async () => true,
-  renameSessionTask: async () => true,
-  listKnownWorkspaces: async () => [],
-}));
 
 /** Backend whose session/resume fails with the given error message. */
 function fakeBackend(resumeError = "Session ID 不存在"): {

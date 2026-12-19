@@ -29,9 +29,9 @@
  *     the first_input form itself from the prompt text).
  *
  * The same registration also hears `turn.completed` / `turn.failed`: every turn
- * that ends in this backend touches the session's tasks-index row, so the App's
- * list keeps a conversation driven from an editor at its real recency and
- * outcome (see onTurnEnded).
+ * that ends in this backend refreshes the session's tasks-index row, so the
+ * App's list keeps a conversation driven from an editor at its real model and
+ * outcome (see `handleEvent`).
  *
  * Alias semantics: clients can hold DIFFERENT acpSids for one backend
  * conversation (`server.sessionAliases`) — the pin check, the title maps, and
@@ -46,8 +46,8 @@ import { randomUUID } from "node:crypto";
 
 import type { EventListener } from "../backend/client.js";
 import type { ZcodeEvent } from "../backend/types.js";
-import { isTitleOverridden, renameSessionTask, updateSessionTitle } from "../tasks-index.js";
-import type { TaskOutcome } from "../tasks-index.js";
+import { isTitleOverridden, renameSessionTask } from "../tasks-index.js";
+import { refreshSessionPresentation } from "../app-session-mirror.js";
 import { refreshTerminalTabTitle } from "../terminal-title.js";
 import type { ZcodeAcpServer } from "../server.js";
 import { log, warn } from "../utils.js";
@@ -197,8 +197,18 @@ export class SessionTitleListener implements EventListener {
   }
 
   handleEvent(event: ZcodeEvent): void {
+    // A turn that ends refreshes the session's App row presentation (the
+    // title/outcome facts come from the backend's own `sessions-index`
+    // stream). Heard here rather than at a turn runner's exit: the runners
+    // number several, and each owns its own early returns.
     if (event.type === "turn.completed" || event.type === "turn.failed") {
-      this.onTurnEnded(event);
+      void refreshSessionPresentation(this.server, this.zcodeSid).catch((e) =>
+        log(
+          `SessionTitleListener: tasks-index presentation refresh failed (non-fatal): ${
+            e instanceof Error ? e.message : String(e)
+          }`,
+        ),
+      );
       return;
     }
     if (event.type !== "session.titleUpdated") return;
@@ -266,13 +276,8 @@ export class SessionTitleListener implements EventListener {
       this.server.touchSessionSummary(sid, title);
       refreshTerminalTabTitle(this.server, sid);
     }
-    void updateSessionTitle(this.zcodeSid, title, title).catch((e) =>
-      log(
-        `SessionTitleListener: tasks-index persist failed (non-fatal): ${
-          e instanceof Error ? e.message : String(e)
-        }`,
-      ),
-    );
+    // The App's row title is the backend's own `sessions-index` summary of
+    // this same push (app-session-mirror writes it) — nothing to persist here.
     // session_info_update per alias: clients route by the payload sessionId,
     // so a client holding a different alias would drop a single-id emit.
     for (const sid of aliases) {
@@ -290,48 +295,4 @@ export class SessionTitleListener implements EventListener {
     }
     log(`  [title] adopted backend title (${source}): "${title}"`);
   }
-
-  /**
-   * Every turn that ends in this backend — foreground, chained or orphan —
-   * keeps the session's tasks-index row current, so the App's list shows a
-   * conversation driven from an editor at its real recency and outcome instead
-   * of freezing it at its first turn. Heard on the event stream rather than at
-   * each turn runner's exit: the runners number several, and each owns its own
-   * early returns.
-   */
-  private onTurnEnded(event: ZcodeEvent): void {
-    const zcodeSid = this.zcodeSid;
-    const outcome = outcomeOf(event);
-    void tasksIndex
-      .then(({ touchSessionTask }) => touchSessionTask(zcodeSid, outcome))
-      .catch((e) =>
-        log(
-          `SessionTitleListener: tasks-index touch failed (non-fatal): ${
-            e instanceof Error ? e.message : String(e)
-          }`,
-        ),
-      );
-  }
-}
-
-/**
- * tasks-index, resolved once at startup. A dynamic import rather than static
- * bindings, like every other event-path consumer of it: test files stub the
- * module with just the exports they assert, and a static binding of one they
- * omit throws at the call site.
- */
-const tasksIndex = import("../tasks-index.js");
-
-/**
- * The backend's turn result as the App's task_status / cli_last_outcome
- * vocabulary. `resultType` is `success` | `cancelled` | `error_*` (enum
- * verified against the 4.2.0 bundle, 2026-12-09) and absent on an older
- * backend's plain success, the same default the event translator applies.
- */
-function outcomeOf(event: ZcodeEvent): TaskOutcome {
-  if (event.type === "turn.failed") return "error";
-  const resultType = event.payload["resultType"];
-  if (resultType === undefined || resultType === "success") return "completed";
-  if (resultType === "cancelled") return "interrupted";
-  return "error";
 }
