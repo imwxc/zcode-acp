@@ -24,6 +24,8 @@ import * as acp from "@agentclientprotocol/sdk/unstable";
 import { z } from "zod";
 
 import { accountUsageStatsViaHub } from "./handlers/account.js";
+import { sessionContextUsage } from "./handlers/context-usage.js";
+import { modelQuota } from "./handlers/model-quota.js";
 import { authenticate } from "./handlers/authenticate.js";
 import { installCrashGuards } from "./crash-guards.js";
 import {
@@ -315,6 +317,12 @@ export function buildV1App(
       // `data.kind` so clients can hide the quota UI. Hub-first: converge on
       // the hub's cached /api/quota when remote is on, local query otherwise.
       .onRequest("account/usage_stats", z.object({}).passthrough(), () => accountUsageStatsViaHub())
+      .onRequest("account/model_quota", z.object({ model: z.string() }), (ctx) =>
+        modelQuota(ctx.params.model),
+      )
+      .onRequest("session/context_usage", extParams, (ctx) =>
+        sessionContextUsage(server, ctx.params.sessionId),
+      )
       .onRequest("session/prompt", (ctx) => {
         // Mirror the user's message to every other client before the turn
         // starts — the prompting client renders it locally, the others only

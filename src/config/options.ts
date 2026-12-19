@@ -35,7 +35,7 @@ import {
 } from "./account-provider.js";
 import { readCredentialConfig } from "./bridge-accounts.js";
 import { parseModelRefValue } from "./model-resolution.js";
-import { registryContextWindow } from "./registry-context-window.js";
+import { imageInputLeaf, registryContextWindow, registryModelProperties } from "./registry-context-window.js";
 import { initialSessionMode } from "./settings.js";
 import { isSessionMode, loadUserConfig } from "./user-config.js";
 
@@ -112,6 +112,7 @@ interface PersonalModels {
   modelsByProvider: Map<string, string[]>;
   /** context window per `providerId\modelId` (formatModelValue separator). */
   contextByModel: Map<string, number>;
+  imageInputByModel: Map<string, boolean | null>;
   /** reasoning level values per `providerId\modelId`, file order. */
   reasoningByModel: Map<string, string[]>;
   /**
@@ -143,6 +144,7 @@ function loadPersonalModels(): PersonalModels | null {
   const out: PersonalModels = {
     modelsByProvider: new Map(),
     contextByModel: new Map(),
+    imageInputByModel: new Map(),
     reasoningByModel: new Map(),
     disabledByProvider: new Map(),
     providers: [],
@@ -162,6 +164,8 @@ function loadPersonalModels(): PersonalModels | null {
     const key = `${pid}\\${rule.modelId}`;
     const ctx = rule.config?.properties?.contextWindow;
     if (ctx && ctx > 0) out.contextByModel.set(key, ctx);
+    const imageInput = imageInputLeaf(rule.config);
+    if (imageInput !== undefined) out.imageInputByModel.set(key, imageInput);
     const values = rule.config?.optionSpecs?.reasoningLevel?.values;
     if (values?.length) out.reasoningByModel.set(key, values);
   }
@@ -920,6 +924,41 @@ function buildModelSelectOptions(models: ModelRef[]): Array<{ value: string; nam
 }
 
 /**
+ * The editor looks up _meta.zcode.modelChoices by the exact advertised ACP
+ * value. Keep native option names and values stable for other clients. Only
+ * project display fields, never provider credentials or API configuration.
+ */
+function modelChoiceIndex(models: ModelRef[]) {
+  const personal = loadPersonalModels();
+  const accountRules = readBuiltinTable()?.table.config?.providerConfigRules?.providerRules ?? [];
+  const providers = new Map<string, { providerName: string; providerKind?: string }>();
+  return Object.fromEntries(models.map(({ providerId, providerName, modelId }) => {
+    const configId = configProviderIdFor(providerId);
+    let provider = providers.get(providerId);
+    if (!provider) {
+      const accountId = accountProviderIdFor(configId);
+      const account = accountRules.find((rule) => rule.providerId === accountId)?.config?.access;
+      const personalRule = personal?.providers.find(({ pid }) => pid === configId)?.rule;
+      if (account?.type === "zhipu-account" && ["individual-coding-plan", "team-coding-plan"].includes(account.mode ?? "")) {
+        const name = account.accountType === "bigmodel" ? "BigModel" : account.accountType === "zai" ? "Z.ai" : providerName;
+        provider = { providerName: name, providerKind: account.mode === "team-coding-plan" ? "team" : "personal" };
+      } else {
+        provider = {
+          providerName: personalRule?.providerName || providerName,
+          ...(personalRule?.config?.access?.type === "api-key" && { providerKind: "api" }),
+        };
+      }
+      providers.set(providerId, provider);
+    }
+    const fromPersonal = personal?.imageInputByModel.get(formatModelValue(configId, modelId));
+    const vision = fromPersonal === undefined ? registryModelProperties(providerId, modelId).vision : fromPersonal;
+    return [formatModelValue(providerId, modelId), {
+      providerId, ...provider, modelName: modelId, ...(typeof vision === "boolean" && { vision }),
+    }];
+  }));
+}
+
+/**
  * Parse a configOption `value` back into { providerId, modelId }.
  *
  * A value without `\` is a legacy bare modelId → resolve to the first enabled
@@ -1495,7 +1534,7 @@ export async function buildConfigOptions(
       // refresh vehicle: every rebuild (switch, credential change, config_
       // option_update) re-attaches it, so the provider list stays live for
       // the whole session lifetime. See docs/CONFIG-OPTIONS.md.
-      _meta: { zcode: buildProviderMeta(currentProvider, localModels) },
+      _meta: { zcode: { ...buildProviderMeta(currentProvider, localModels), modelChoices: modelChoiceIndex(allModels) } },
     },
   ];
   // The mode item is present only when this sync CONFIRMED the base mode (the
@@ -1627,8 +1666,22 @@ function canonicalizeInitialModelOption(
   const currentValue = choices.some((choice) => choice.value === mappedCurrent)
     ? mappedCurrent
     : (choices[0]?.value ?? existing.currentValue);
-  options[index] = { ...existing, currentValue, options: choices };
+  options[index] = replaceModelChoices(existing, models, choices, currentValue);
   return options;
+}
+
+function replaceModelChoices(
+  existing: Extract<acp.SessionConfigOption, { type: "select" }>,
+  models: ModelRef[],
+  choices: Array<{ value: string; name: string }>,
+  currentValue: string,
+): acp.SessionConfigOption {
+  return {
+    ...existing, currentValue, options: choices,
+    _meta: { ...existing._meta, zcode: {
+      ...(existing._meta?.zcode as ProviderMetaPayload), modelChoices: modelChoiceIndex(models),
+    } },
+  };
 }
 
 /** Apply a validated, ephemeral create snapshot to a lazy session's initial menu. */
@@ -1671,7 +1724,7 @@ export async function buildInitialConfigOptions(
   const index = options.findIndex((option) => option.id === "model");
   const existing = options[index];
   if (index >= 0 && existing?.type === "select")
-    options[index] = { ...existing, currentValue, options: choices };
+    options[index] = replaceModelChoices(existing, models, choices, currentValue);
   return options;
 }
 

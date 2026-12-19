@@ -730,6 +730,12 @@ plan decline.
 
 ## Extension Methods (0.14.8+)
 
+### Session context and model quota (ACP V1)
+
+`session/context_usage` takes the active ACP `sessionId` and returns `{ usage }`. The token gauge uses `used` and `size`. An optional `breakdown` gives character counts by source and `cache.hitRate` gives the session's weighted cache-hit fraction. When history lacks a breakdown, the native composition reader can supply the current input estimate, marked `breakdownPhase: "draft-preview"`. An estimated token total also carries `estimated: true`. A session with no measurement returns `usage: null`.
+
+`account/model_quota` takes the model picker's provider-qualified `model` value. It returns the available plan windows with `remainingPercent`, optional epoch-millisecond `resetsAt` or `expiresAt`, and the available reset count when reported by that account. Its `state` is `ready`, `unavailable`, or `error`. Both methods are read-only.
+
 ### `session/fork`
 
 Fork a new session from a checkpoint. On the ACP V1 face, the method and the

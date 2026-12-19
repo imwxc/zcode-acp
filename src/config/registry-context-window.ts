@@ -27,8 +27,8 @@
  *   - `template-model` rules match `templateId` + `modelId` exactly;
  *   - `builtinProviderModelRules` match `providerId` + `modelId` exactly.
  *
- * Per rule only the `properties.contextWindow` leaf is folded: `undefined`
- * keeps the earlier value, `null` (or `properties: null`) resets it.
+ * Fold the context window and image-input leaves together: undefined keeps
+ * the earlier value and null resets it.
  *
  * The personal exact rules upstream appends last (`composeEffective`) are NOT
  * walked here — they are the caller's own rung (`modelContextWindow`), which
@@ -55,17 +55,18 @@ import {
 
 /** `properties.contextWindow` as a rule states it: undefined keeps, null resets. */
 type WindowLeaf = number | null | undefined;
+type RuleLeaves = { window: WindowLeaf; vision?: boolean | null };
+type RegistryProperties = { contextWindow?: number; vision?: boolean };
 
-type CompiledRule =
-  | { kind: "exact"; providerId: string; modelId: string; window: WindowLeaf }
-  | { kind: "template"; templateId: string; modelId: string; window: WindowLeaf }
+type CompiledRule = RuleLeaves & (
+  | { kind: "exact"; providerId: string; modelId: string }
+  | { kind: "template"; templateId: string; modelId: string }
   | {
       kind: "pattern";
       model: RegExp;
       apiType?: RegExp;
       baseUrl?: RegExp;
-      window: WindowLeaf;
-    };
+    });
 
 /** What the pattern guards of the walk test a provider against. */
 interface ProviderInputs {
@@ -82,7 +83,7 @@ interface Compiled {
   /** Registry provider id → inputs. A provider missing here is unknown to the registry. */
   providers: Map<string, ProviderInputs>;
   /** `<providerId>\0<modelId>` → answer, so the usage-delta path never re-walks. */
-  answers: Map<string, number | null>;
+  answers: Map<string, RegistryProperties>;
 }
 
 type Api = { type?: string; baseUrl?: string };
@@ -120,6 +121,18 @@ function windowLeaf(config: unknown): WindowLeaf | typeof INVALID {
   return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : INVALID;
 }
 
+export function imageInputLeaf(config: unknown): boolean | null | undefined {
+  if (!isRecord(config)) return undefined;
+  const props = config.properties;
+  if (props === null) return null;
+  if (!isRecord(props)) return undefined;
+  const format = props.inputFormat;
+  if (format === null) return null;
+  if (!isRecord(format)) return undefined;
+  const value = format.supportsImage;
+  return typeof value === "boolean" || value === null ? value : undefined;
+}
+
 /**
  * Compile the table's five model-rule groups into one ordered list. All or
  * nothing: any anomaly (a group that is not an array, a rule that is not an
@@ -149,7 +162,7 @@ function compileRules(table: BuiltinTable): { rules: CompiledRule[] | null; erro
       const apiType = raw.apiTypeMatch === undefined ? undefined : pattern(raw.apiTypeMatch, "");
       const baseUrl = raw.baseUrlMatch === undefined ? undefined : pattern(raw.baseUrlMatch, "");
       if (apiType === null || baseUrl === null) return bad(group, "a guard pattern is malformed");
-      rules.push({ kind: "pattern", model, apiType, baseUrl, window });
+      rules.push({ kind: "pattern", model, apiType, baseUrl, window, vision: imageInputLeaf(raw.config) });
     }
   }
   for (const group of ["templateModelRules", "builtinProviderModelRules"] as const) {
@@ -165,12 +178,12 @@ function compileRules(table: BuiltinTable): { rules: CompiledRule[] | null; erro
         const templateId = raw.templateId;
         if (typeof templateId !== "string" || !templateId)
           return bad(group, "templateId is missing");
-        rules.push({ kind: "template", templateId, modelId, window });
+        rules.push({ kind: "template", templateId, modelId, window, vision: imageInputLeaf(raw.config) });
       } else {
         const providerId = raw.providerId;
         if (typeof providerId !== "string" || !providerId)
           return bad(group, "providerId is missing");
-        rules.push({ kind: "exact", providerId, modelId, window });
+        rules.push({ kind: "exact", providerId, modelId, window, vision: imageInputLeaf(raw.config) });
       }
     }
   }
@@ -278,13 +291,14 @@ function normalizeBaseUrl(value: string): string | undefined {
   }
 }
 
-function resolve(state: Compiled, providerId: string, modelId: string): number | null {
-  if (!state.rules) return null;
+function resolve(state: Compiled, providerId: string, modelId: string): RegistryProperties {
+  if (!state.rules) return {};
   const input = state.providers.get(providerId);
   // A provider the registry does not know has no registry window (scope guard).
-  if (!input) return null;
+  if (!input) return {};
   const baseUrl = input.baseUrl == null ? undefined : normalizeBaseUrl(input.baseUrl);
   let contextWindow: WindowLeaf = undefined;
+  let vision: boolean | null | undefined;
   for (const rule of state.rules) {
     if (rule.kind === "exact") {
       if (rule.providerId !== providerId || rule.modelId !== modelId) continue;
@@ -296,8 +310,9 @@ function resolve(state: Compiled, providerId: string, modelId: string): number |
       if (rule.baseUrl && (baseUrl === undefined || !rule.baseUrl.test(baseUrl))) continue;
     }
     if (rule.window !== undefined) contextWindow = rule.window;
+    if (rule.vision !== undefined) vision = rule.vision;
   }
-  return typeof contextWindow === "number" ? contextWindow : null;
+  return { contextWindow: contextWindow ?? undefined, vision: vision ?? undefined };
 }
 
 /**
@@ -306,14 +321,19 @@ function resolve(state: Compiled, providerId: string, modelId: string): number |
  * gives a window, or an unusable table. Either provider dialect is accepted
  * (`account:…` and its `builtin:…` spelling answer the same).
  */
-export function registryContextWindow(providerId: string, modelId: string): number | null {
+export function registryModelProperties(providerId: string, modelId: string): RegistryProperties {
   const memoKey = `${providerId}\0${modelId}`;
   const state = compiled();
-  if (state.answers.has(memoKey)) return state.answers.get(memoKey) ?? null;
+  const cached = state.answers.get(memoKey);
+  if (cached) return cached;
   const registryId = accountProviderIdFor(configProviderIdFor(providerId));
   const answer = resolve(state, registryId, modelId);
   state.answers.set(memoKey, answer);
   return answer;
+}
+
+export function registryContextWindow(providerId: string, modelId: string): number | null {
+  return registryModelProperties(providerId, modelId).contextWindow ?? null;
 }
 
 /** Test seam: forget the compiled rules and the memoized answers. */

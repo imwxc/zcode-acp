@@ -181,8 +181,7 @@ const DEVICE_MID_PATTERN = /^[\x20-\x7e]+$/u;
  * `settings/app-update.ts` sends to the release service. `null` when either
  * is absent: the gateway requires both.
  */
-export function readZcodeAccountAuth(): StartPlanAuth | null {
-  const jwt = storeStartPlanJwt();
+export function readZcodeAccountAuth(jwt = storeStartPlanJwt()): StartPlanAuth | null {
   let deviceMid: string | undefined;
   try {
     const stateFile = path.join(zcodeHomeDir(), "v2", "telemetry-state.json");
@@ -214,7 +213,7 @@ function pickActiveStartPlan(plans: RawPlan[]): RawPlan | null {
 }
 
 /** Parse the `billing/balance` envelope into normalised windows. */
-export function parseStartPlanBalance(payload: BalanceEnvelope): StartPlanResult {
+export function parseStartPlanBalance(payload: BalanceEnvelope, modelId?: string): StartPlanResult {
   if (typeof payload.code === "number" && payload.code !== 0) {
     // 3101 "coding plan is required" → not entitled; 3001 parameter/auth
     // shape issues → treat as unavailable rather than a hard failure.
@@ -229,22 +228,27 @@ export function parseStartPlanBalance(payload: BalanceEnvelope): StartPlanResult
   if (!startPlan) return { kind: "none" };
   const planName = asString(startPlan.name) ?? asString(startPlan.plan_id) ?? "ZCODE plan";
   const planId = asString(startPlan.plan_id) ?? "";
+  const userPlanId = asString(startPlan.user_plan_id);
   const windows = balances
     .filter((b) => {
-      const matchesPlan =
-        asString(b.user_plan_id) === asString(startPlan.user_plan_id) ||
-        asString(b.plan_id) === planId;
+      const balanceOwner = asString(b.user_plan_id);
+      const samePlanId = asString(b.plan_id) === planId;
       const total = asFiniteNumber(b.total_units);
-      return matchesPlan && total !== null && total > 0;
+      if (total === null || total <= 0) return false;
+      if (modelId === undefined) return balanceOwner === userPlanId || samePlanId;
+      // An account overview tolerates legacy incomplete grants. A model-specific
+      // card must be attributable to this subscription and have a real balance.
+      const matchesPlan = userPlanId && balanceOwner
+        ? balanceOwner === userPlanId
+        : planId.length > 0 && samePlanId;
+      const hasBalance = asFiniteNumber(b.remaining_units) !== null || asFiniteNumber(b.used_units) !== null;
+      return matchesPlan && hasBalance;
     })
     .map((b): StartPlanWindow => {
       const totalUnits = asFiniteNumber(b.total_units) ?? 0;
       const usedUnits = Math.max(0, asFiniteNumber(b.used_units) ?? 0);
       const remainingRaw = asFiniteNumber(b.remaining_units);
-      const remainingUnits = Math.max(
-        0,
-        remainingRaw ?? (usedUnits > 0 ? totalUnits - usedUnits : totalUnits),
-      );
+      const remainingUnits = Math.max(0, remainingRaw ?? (totalUnits - usedUnits));
       const capabilities = Array.isArray(b.capabilities)
         ? b.capabilities.filter((c): c is string => typeof c === "string")
         : [];
@@ -265,7 +269,8 @@ export function parseStartPlanBalance(payload: BalanceEnvelope): StartPlanResult
         ...(resetsAt !== undefined && { resetsAt }),
         oneTime: true,
       };
-    });
+    })
+    .filter(window => modelId === undefined || window.modelIds.some(id => id.toLowerCase() === modelId.toLowerCase()));
   return { kind: "success", planId, planName, windows };
 }
 
@@ -274,7 +279,7 @@ export function parseStartPlanBalance(payload: BalanceEnvelope): StartPlanResult
  * failures ({@link StartPlanStatusError}) or network errors — the caller maps
  * them to `kind`s, and unknown ones to `unavailable`.
  */
-async function fetchStartPlanBalance(
+export async function fetchStartPlanBalance(
   auth: StartPlanAuth,
   fetchImpl: typeof fetch = globalThis.fetch,
   env: NodeJS.ProcessEnv = process.env,

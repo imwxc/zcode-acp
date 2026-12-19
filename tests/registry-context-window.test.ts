@@ -45,7 +45,8 @@ vi.mock("../src/backend/resolve.js", async (importOriginal) => ({
 
 const { registryContextWindow, resetRegistryContextWindowForTests } =
   await import("../src/config/registry-context-window.js");
-const { modelContextWindow } = await import("../src/config/options.js");
+const { modelContextWindow, buildInitialConfigOptions } = await import("../src/config/options.js");
+const { ZcodeAcpServer } = await import("../src/server.js");
 
 const window = (contextWindow: number) => ({ properties: { contextWindow } });
 
@@ -218,6 +219,25 @@ afterEach(() => {
 });
 
 describe("registryContextWindow: the rule walk", () => {
+  it("publishes display-only picker metadata with provider-specific image flags", async () => {
+    const format = (supportsImage: boolean) => ({ properties: { inputFormat: { supportsImage } } });
+    writeTable(tableWith((groups) => {
+      groups.modelRules = [{ modelMatch: "shared", config: format(true) }];
+    }));
+    const relay = "relay";
+    writePersonal(personalConfig([
+      { providerId: relay, providerName: "Private relay", config: { access: { type: "api-key", apiKey: "private" } } },
+    ], [{ providerId: relay, modelId: "shared", config: format(false) }]));
+    const refs = [BIGMODEL, relay].map((providerId) => ({ providerId, modelId: "shared" }));
+    const options = await buildInitialConfigOptions(new ZcodeAcpServer(), undefined, {
+      session: { sessionId: "fixture" }, settings: { model: { current: refs[0], available: refs.map((ref) => ({ ref })) } },
+    });
+    const model = options.find((option) => option.id === "model");
+    expect(model?._meta?.zcode.modelChoices).toEqual({
+      [BIGMODEL + "\\shared"]: { providerId: BIGMODEL, providerName: "BigModel", providerKind: "personal", modelName: "shared", vision: true },
+      [relay + "\\shared"]: { providerId: relay, providerName: "Private relay", providerKind: "api", modelName: "shared", vision: false },
+    });
+  });
   it("walks the five groups in upstream order, a later rule winning", () => {
     // model `.*` → the bigmodel provider-site rule (a later group) wins.
     expect(registryContextWindow(BIGMODEL, "GLM-5.4")).toBe(1_048_576);
