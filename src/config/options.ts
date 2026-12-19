@@ -1550,6 +1550,14 @@ export async function buildConfigOptions(
       type: "select",
       currentValue: currentMode,
       options: [...CONFIG_META.mode.options],
+      // ACP folds the Plan switch into the mode id; a client that shows Plan
+      // as its own toggle (the desktop app's composer) needs the base mode
+      // under it. null = that half was never confirmed by the runtime.
+      _meta: {
+        zcode: {
+          modeState: { base: resolution.base ?? null, planEnabled: resolution.plan ?? null },
+        },
+      },
     });
   }
   options.push({

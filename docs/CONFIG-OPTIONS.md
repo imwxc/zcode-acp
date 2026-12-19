@@ -135,3 +135,19 @@ An unknown Plan flag never withholds the mode: the base mode is advertised as-is
 later mode event or explicit switch folds Plan in. Mode confirmations belong to a specific
 backend process and session runtime, so a session rebuild retires the previous Plan
 record — the retired value never answers for the new runtime.
+
+### Plan as its own toggle: `_meta.zcode.modeState`
+
+The `mode` item folds Plan into its `currentValue`, so a client that shows Plan as a
+separate switch (the desktop app's composer) could not recover the mode underneath a
+plan-active session. The item carries both halves:
+
+```json
+{ "modeState": { "base": "build", "planEnabled": true } }
+```
+
+- `base` — the base permission mode.
+- `planEnabled` — `true` / `false` once the runtime confirmed the switch, `null` while
+  it is unknown (the normal state after a cold recovery). Read `null` as "off, unverified".
+
+Turning Plan on is a switch to `plan`; turning it off is a switch to `base`.
