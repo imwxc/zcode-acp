@@ -23,8 +23,11 @@
  * swallowed so they never break session traffic.
  */
 
+import { createHash } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
+import { pathToFileURL } from "node:url";
 import path from "node:path";
 
 import { warn, zcodeHomeDir, ZCODE_CREDS_PATH } from "./utils.js";
@@ -52,7 +55,16 @@ async function loadSqlite(): Promise<DatabaseSyncCtor | null> {
     };
     DatabaseSync = mod.DatabaseSync;
   } catch {
-    DatabaseSync = null; // Node < 22, sqlite unavailable, or flag missing
+    try {
+      // Vite intercepts dynamic imports of this experimental Node builtin.
+      DatabaseSync = (
+        createRequire(import.meta.url)("node:sqlite") as {
+          DatabaseSync: DatabaseSyncCtor;
+        }
+      ).DatabaseSync;
+    } catch {
+      DatabaseSync = null;
+    }
   }
   return DatabaseSync;
 }
@@ -79,6 +91,293 @@ function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
 }
 
+export interface PurgeTaskSnapshot {
+  taskId: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface PurgeTaskIdentity {
+  sessionId: string;
+  workspacePath: string;
+  createdAt: number;
+  projectionUpdatedAt: number;
+}
+
+export interface PurgeIndexProof {
+  sessionId: string;
+  row?: PurgeTaskSnapshot;
+  requireTombstone?: "deleted" | "retired";
+  dirtyRows?: ReturnType<typeof readLegacyPurgeRows>;
+  cleanupAllowed?: false;
+}
+
+interface PurgeIndexRow extends PurgeTaskSnapshot {
+  workspacePath: string;
+  deleted: number;
+  archived: number;
+}
+
+type TaskWorkspaceCheck =
+  | ({ status: "ok" } & PurgeIndexRow)
+  | { status: "missing" | "mismatch" | "ambiguous" }
+  | { status: "unavailable"; error: string };
+
+export type PurgeProjection =
+  | { status: "committed" | "already_applied"; identity: PurgeTaskIdentity; retiredByPurge?: true }
+  | { status: "missing" | "attribution_conflict" | "unavailable" };
+
+const PURGE_INDEX_COLUMNS =
+  "task_id AS taskId, workspace_path AS workspacePath, " +
+  "created_at AS createdAt, updated_at AS updatedAt, deleted, archived";
+
+function isPurgeIndexTimestamp(value: number): boolean {
+  return Number.isSafeInteger(value) && value >= 0;
+}
+
+function hasPurgeIdentity(row: PurgeTaskSnapshot): boolean {
+  return isPurgeIndexTimestamp(row.createdAt) && isPurgeIndexTimestamp(row.updatedAt);
+}
+
+async function withPurgeIndex<T>(
+  dbPath: string,
+  write: boolean,
+  fn: (db: InstanceType<DatabaseSyncCtor>) => T,
+): Promise<T> {
+  const Sqlite = await loadSqlite();
+  if (!Sqlite) throw new Error("node:sqlite unavailable");
+  for (const backoff of [20, 40, 80, 160, 0]) {
+    let db: InstanceType<DatabaseSyncCtor> | undefined;
+    try {
+      // SQLite's URI mode fails if the index disappeared before open.
+      db = new Sqlite(purgeIndexUri(dbPath, write), { readOnly: !write });
+      db.exec("PRAGMA busy_timeout=50");
+      if (write) db.exec("BEGIN IMMEDIATE");
+      const result = fn(db);
+      if (write) db.exec("COMMIT");
+      return result;
+    } catch (e) {
+      if (!backoff || !isBusyError(e)) throw e;
+    } finally {
+      db?.close(); // Rolls back a transaction that threw.
+    }
+    await sleep(backoff);
+  }
+  throw new Error("tasks index unavailable");
+}
+
+export function purgeIndexUri(dbPath: string = TASKS_INDEX_PATH, write = true): string {
+  const uri = pathToFileURL(dbPath);
+  uri.searchParams.set("mode", write ? "rw" : "ro");
+  return uri.href;
+}
+
+function taskWorkspaceCheck(
+  rows: PurgeIndexRow[],
+  workspacePath: string,
+): Exclude<TaskWorkspaceCheck, { status: "unavailable" }> {
+  if (rows.length === 0) return { status: "missing" };
+  if (rows.length !== 1) return { status: "ambiguous" };
+  const row = rows[0]!;
+  return row.workspacePath === workspacePath && hasPurgeIdentity(row)
+    ? { ...row, status: "ok" }
+    : { status: "mismatch" };
+}
+
+export async function verifyUniqueTaskWorkspace(
+  sessionId: string,
+  workspacePath: string,
+  dbPath: string = TASKS_INDEX_PATH,
+): Promise<TaskWorkspaceCheck> {
+  try {
+    return await withPurgeIndex(dbPath, false, (db) =>
+      taskWorkspaceCheck(
+        db
+          .prepare("SELECT " + PURGE_INDEX_COLUMNS + " FROM tasks WHERE task_id=?")
+          .all(sessionId) as unknown as PurgeIndexRow[],
+        workspacePath,
+      ),
+    );
+  } catch (error) {
+    return { status: "unavailable", error: String(error) };
+  }
+}
+
+export async function snapshotWorkspaceTasks(
+  workspacePath: string,
+  dbPath: string = TASKS_INDEX_PATH,
+): Promise<
+  | { status: "ok"; rows: Array<PurgeTaskSnapshot & { uniquelyOwned: boolean }> }
+  | { status: "unavailable"; error: string }
+> {
+  try {
+    const rows = await withPurgeIndex(
+      dbPath,
+      false,
+      (db) =>
+        db
+          .prepare(
+            "SELECT task_id AS taskId, created_at AS createdAt, updated_at AS updatedAt, " +
+              "(SELECT count(*) FROM tasks WHERE task_id=t.task_id)=1 AS uniquelyOwned " +
+              "FROM tasks t WHERE workspace_path=? ORDER BY updated_at DESC, task_id",
+          )
+          .all(workspacePath) as unknown as Array<PurgeTaskSnapshot & { uniquelyOwned: number }>,
+    );
+    return {
+      status: "ok",
+      rows: rows.map((row) => ({
+        ...row,
+        uniquelyOwned: row.uniquelyOwned === 1 && hasPurgeIdentity(row),
+      })),
+    };
+  } catch (error) {
+    return { status: "unavailable", error: String(error) };
+  }
+}
+
+export function projectPurgeTask(
+  db: InstanceType<DatabaseSyncCtor>,
+  target: PurgeTaskSnapshot,
+  workspacePath: string,
+  table: "tasks" | "purge_index.tasks",
+): PurgeProjection {
+  const row = taskWorkspaceCheck(
+    db
+      .prepare("SELECT " + PURGE_INDEX_COLUMNS + " FROM " + table + " WHERE task_id=?")
+      .all(target.taskId) as unknown as PurgeIndexRow[],
+    workspacePath,
+  );
+  if (row.status === "missing") return { status: "missing" };
+  if (
+    row.status !== "ok" ||
+    row.createdAt !== target.createdAt ||
+    row.updatedAt !== target.updatedAt
+  ) {
+    return { status: "attribution_conflict" };
+  }
+  const alreadyApplied = row.deleted === 1 && row.archived === 1;
+  if (!alreadyApplied)
+    db.prepare(
+      "UPDATE " + table + " SET deleted=1, archived=1 WHERE task_id=? AND workspace_path=?",
+    ).run(target.taskId, workspacePath);
+  return {
+    status: alreadyApplied ? "already_applied" : "committed",
+    ...(row.archived === 0 && { retiredByPurge: true }),
+    identity: {
+      sessionId: target.taskId,
+      workspacePath,
+      createdAt: row.createdAt,
+      projectionUpdatedAt: row.updatedAt,
+    },
+  };
+}
+
+export async function markTasksPurgeQueued(
+  targets: readonly PurgeTaskSnapshot[],
+  workspacePath: string,
+  dbPath: string = TASKS_INDEX_PATH,
+): Promise<Map<string, PurgeProjection>> {
+  if (!targets.length) return new Map();
+  try {
+    return await withPurgeIndex(
+      dbPath,
+      true,
+      (db) =>
+        new Map(
+          targets.map((target) => [
+            target.taskId,
+            projectPurgeTask(db, target, workspacePath, "tasks"),
+          ]),
+        ),
+    );
+  } catch {
+    return new Map(targets.map(({ taskId }) => [taskId, { status: "unavailable" }]));
+  }
+}
+
+/** Restore only the same projection, under the sidecar and attached index locks. */
+export function unretirePurgeProjection(
+  db: InstanceType<DatabaseSyncCtor>,
+  identity: PurgeTaskIdentity,
+): boolean {
+  const { sessionId, workspacePath, createdAt, projectionUpdatedAt } = identity;
+  return (
+    db
+      .prepare(
+        "UPDATE purge_index.tasks SET archived=0 WHERE task_id=? AND workspace_path=? AND deleted=1 AND archived=1 " +
+          "AND created_at=? AND updated_at=? AND (SELECT count(*) FROM purge_index.tasks WHERE task_id=?)=1",
+      )
+      .run(sessionId, workspacePath, createdAt, projectionUpdatedAt, sessionId).changes === 1
+  );
+}
+
+export async function softDeleteSnapshotRows(
+  targets: readonly PurgeTaskSnapshot[],
+  workspacePath: string,
+  dbPath: string = TASKS_INDEX_PATH,
+): Promise<number | null> {
+  if (!targets.length) return 0;
+  try {
+    return await withPurgeIndex(dbPath, true, (db) => {
+      const mark = db.prepare(
+        "UPDATE tasks SET deleted=1 WHERE task_id=? AND workspace_path=? AND deleted=0 " +
+          "AND created_at=? AND updated_at=? " +
+          "AND (SELECT count(*) FROM tasks WHERE task_id=?)=1",
+      );
+      return targets.reduce(
+        (count, row) =>
+          count +
+          Number(
+            mark.run(row.taskId, workspacePath, row.createdAt, row.updatedAt, row.taskId).changes,
+          ),
+        0,
+      );
+    });
+  } catch {
+    return null;
+  }
+}
+
+type PurgeCleanupResult = "removed" | "already_absent" | "identity_changed" | "retired_dirty";
+
+/** Called within the sidecar's claim-fenced transaction on the attached index. */
+export function deleteTaskRowsForWorkspace(
+  db: InstanceType<DatabaseSyncCtor>,
+  identities: readonly PurgeTaskIdentity[],
+  workspacePath: string,
+  legacyRoot?: string,
+): Map<string, PurgeCleanupResult> {
+  if (!identities.length) return new Map();
+  const read = db.prepare("SELECT count(*) AS count FROM purge_index.tasks WHERE task_id=?");
+  const remove = db.prepare(
+    "DELETE FROM purge_index.tasks WHERE task_id=? AND workspace_path=? " +
+      (legacyRoot ? "AND (task_id<>? OR deleted=1) " : "AND deleted=1 AND archived=1 ") +
+      "AND created_at=? AND updated_at=?",
+  );
+  return new Map(
+    identities.map((identity) => {
+      const { sessionId, createdAt, projectionUpdatedAt } = identity;
+      const count = read.get(sessionId)?.["count"];
+      if (count === 0) return [sessionId, "already_absent"];
+      if (
+        count !== 1 ||
+        identity.workspacePath !== workspacePath ||
+        !isPurgeIndexTimestamp(createdAt) ||
+        !isPurgeIndexTimestamp(projectionUpdatedAt)
+      )
+        return [sessionId, "identity_changed"];
+      const { changes } = remove.run(
+        sessionId,
+        workspacePath,
+        ...(legacyRoot ? [legacyRoot] : []),
+        createdAt,
+        projectionUpdatedAt,
+      );
+      return [sessionId, changes === 1 ? "removed" : "identity_changed"];
+    }),
+  );
+}
+
 /**
  * Open a connection to tasks-index.sqlite and run `fn` against it, retrying on
  * SQLITE_BUSY contention from the App's Electron host. Two short backoffs
@@ -92,6 +391,7 @@ function sleep(ms: number): Promise<void> {
 async function withSqliteRetry<T>(
   fn: (con: InstanceType<DatabaseSyncCtor>) => T,
   dbPath: string = TASKS_INDEX_PATH,
+  opts: { readOnly?: boolean } = {},
 ): Promise<T | null> {
   const Sqlite = await loadSqlite();
   if (!Sqlite) return null; // node:sqlite unavailable (Node < 22)
@@ -100,18 +400,19 @@ async function withSqliteRetry<T>(
     // constructor itself throws (SQLITE_BUSY can surface at open time).
     let con: InstanceType<DatabaseSyncCtor> | null = null;
     try {
-      con = new Sqlite(dbPath, { timeout: 5000 });
+      con = new Sqlite(dbPath, {
+        timeout: 5000,
+        ...(opts.readOnly ? { readOnly: true } : {}),
+      });
       return fn(con);
     } catch (e) {
       // Retry only on transient busy/locked; surface everything else.
-      if (attempt < 2 && isBusyError(e)) {
-        await sleep(200 * (attempt + 1)); // 200ms, 400ms
-        continue;
-      }
-      throw e;
+      if (attempt >= 2 || !isBusyError(e)) throw e;
     } finally {
       con?.close();
     }
+    // Release the connection before waiting so other bridges can make progress.
+    await sleep(200 * (attempt + 1)); // 200ms, 400ms
   }
   // Unreachable — the loop either returns or throws — but satisfies TS.
   throw new Error("withSqliteRetry: exhausted retries without resolution");
@@ -880,12 +1181,13 @@ export async function renameSessionTask(taskId: string, title: string): Promise<
  * minimal tombstone row first — INSERT OR IGNORE never touches an existing
  * row's title/overrides; the UPDATE then flips the flag (idempotent).
  */
-export async function softDeleteTask(opts: {
+interface SoftDeleteTaskOptions {
   taskId: string;
   workspacePath: string;
   title?: string;
-}): Promise<boolean> {
-  if (!existsSync(TASKS_INDEX_PATH)) return false;
+}
+
+function prepareTaskTombstone(opts: SoftDeleteTaskOptions) {
   const nowMs = Date.now();
   const title = (opts.title ?? "").trim().slice(0, 80) || "deleted session";
   const meta = {
@@ -901,43 +1203,43 @@ export async function softDeleteTask(opts: {
     status: "completed",
     target: null,
   };
-  let metaJson: string;
-  try {
-    metaJson = JSON.stringify(meta);
-  } catch {
-    return false;
-  }
-  try {
-    const result = await withSqliteRetry((con) => {
-      // Insert ONLY when no row carries the task id anywhere: an existing row
-      // may spell its workspace_key differently (desktop-created, another
-      // bridge cwd), and a blind INSERT OR IGNORE would add a duplicate
-      // instead of ignoring. The flip below is task_id-scoped either way.
-      const existing = con.prepare("SELECT 1 FROM tasks WHERE task_id=?").get(opts.taskId);
-      if (!existing) {
-        con
-          .prepare(
-            "INSERT OR IGNORE INTO tasks " +
-              "(workspace_key, workspace_path, workspace_identity, task_id, " +
-              " title, task_status, provider, mode, model, " +
-              " created_at, updated_at, unread_at, pinned, archived, deleted, " +
-              " title_overridden, meta_json, searchable_text) " +
-              "VALUES (?, ?, NULL, ?, ?, 'completed', 'glm', 'default', NULL, ?, ?, NULL, 0, 0, 1, 0, ?, ?)",
-          )
-          .run(
-            opts.workspacePath,
-            opts.workspacePath,
-            opts.taskId,
-            title,
-            nowMs,
-            nowMs,
-            metaJson,
-            title,
-          );
-      }
+  const metaJson = JSON.stringify(meta);
+  return (con: InstanceType<DatabaseSyncCtor>, existing: boolean) => {
+    if (!existing) {
       con
-        .prepare("UPDATE tasks SET deleted=1, updated_at=? WHERE task_id=? AND deleted=0")
-        .run(nowMs, opts.taskId);
+        .prepare(
+          "INSERT OR IGNORE INTO tasks " +
+            "(workspace_key, workspace_path, workspace_identity, task_id, " +
+            " title, task_status, provider, mode, model, " +
+            " created_at, updated_at, unread_at, pinned, archived, deleted, " +
+            " title_overridden, meta_json, searchable_text) " +
+            "VALUES (?, ?, NULL, ?, ?, 'completed', 'glm', 'default', NULL, ?, ?, NULL, 0, 0, 1, 0, ?, ?)",
+        )
+        .run(
+          opts.workspacePath,
+          opts.workspacePath,
+          opts.taskId,
+          title,
+          nowMs,
+          nowMs,
+          metaJson,
+          title,
+        );
+    }
+    con
+      .prepare("UPDATE tasks SET deleted=1, updated_at=? WHERE task_id=? AND deleted=0")
+      .run(nowMs, opts.taskId);
+  };
+}
+
+export async function softDeleteTask(opts: SoftDeleteTaskOptions): Promise<boolean> {
+  if (!existsSync(TASKS_INDEX_PATH)) return false;
+  try {
+    const write = prepareTaskTombstone(opts);
+    const result = await withSqliteRetry((con) => {
+      // Insert only when this ID is absent, even if an existing row spells
+      // its workspace_key differently from this bridge.
+      write(con, !!con.prepare("SELECT 1 FROM tasks WHERE task_id=?").get(opts.taskId));
       return true;
     });
     // null = node:sqlite unavailable (withSqliteRetry ran nothing) — the
@@ -945,6 +1247,120 @@ export async function softDeleteTask(opts: {
     return result ?? false;
   } catch (e) {
     warn(`tasks-index soft delete skipped: ${e instanceof Error ? e.message : String(e)}`);
+    return false;
+  }
+}
+
+/** Tombstone exactly one incarnation and capture its identity in the same write. */
+export async function capturePurgeTombstone(
+  opts: SoftDeleteTaskOptions,
+): Promise<PurgeIndexRow | null> {
+  try {
+    const write = prepareTaskTombstone(opts);
+    return await withPurgeIndex(TASKS_INDEX_PATH, true, (db) => {
+      const read = db.prepare(
+        "SELECT " + PURGE_INDEX_COLUMNS + " FROM tasks WHERE task_id=? LIMIT 2",
+      );
+      const before = read.all(opts.taskId) as unknown as PurgeIndexRow[];
+      if (before.length > 1 || (before[0] && !hasPurgeIdentity(before[0]))) return null;
+      write(db, before.length === 1);
+      const row = read.get(opts.taskId) as unknown as PurgeIndexRow | undefined;
+      return row?.deleted === 1 ? row : null;
+    });
+  } catch (error) {
+    warn("tasks-index purge tombstone skipped: " + String(error));
+    return null;
+  }
+}
+
+/** Raw legacy index facts. Nullable timestamps are evidence for attribution, not for cleanup. */
+function legacyMetaDigest(value: unknown): string | null {
+  if (typeof value === "string") return "text:" + createHash("sha256").update(value).digest("hex");
+  if (value instanceof Uint8Array)
+    return "blob:" + createHash("sha256").update(value).digest("hex");
+  if (value === null) return null;
+  return typeof value + ":" + String(value);
+}
+
+export function readLegacyPurgeRows(
+  db: InstanceType<DatabaseSyncCtor>,
+  table: "tasks" | "purge_index.tasks",
+  taskId: string,
+): Record<string, unknown>[] {
+  return db
+    .prepare(
+      "SELECT workspace_key, workspace_path, workspace_identity, created_at, updated_at, deleted, archived, meta_json " +
+        "FROM " +
+        table +
+        " WHERE task_id=? ORDER BY workspace_key",
+    )
+    .all(taskId)
+    .map(({ meta_json, ...row }) => ({
+      ...row,
+      meta_digest: legacyMetaDigest(meta_json),
+    }));
+}
+
+export async function captureDirtyPurgeTombstone(
+  taskId: string,
+  workspaceKey: (path: string) => string,
+): Promise<{
+  taskId: string;
+  workspacePath: string;
+  dirtyRows: ReturnType<typeof readLegacyPurgeRows>;
+} | null> {
+  try {
+    return await withPurgeIndex(TASKS_INDEX_PATH, true, (db) => {
+      const rows = readLegacyPurgeRows(db, "tasks", taskId);
+      const workspacePath = rows[0]?.["workspace_path"];
+      if (
+        typeof workspacePath !== "string" ||
+        !workspacePath ||
+        (rows.length === 1 &&
+          typeof rows[0]?.["created_at"] === "number" &&
+          typeof rows[0]?.["updated_at"] === "number" &&
+          isPurgeIndexTimestamp(rows[0]["created_at"]) &&
+          isPurgeIndexTimestamp(rows[0]["updated_at"]))
+      ) {
+        return null;
+      }
+      const key = workspaceKey(workspacePath);
+      if (
+        rows.some(
+          (row) =>
+            typeof row["workspace_path"] !== "string" ||
+            !row["workspace_path"] ||
+            workspaceKey(row["workspace_path"]) !== key,
+        )
+      )
+        return null;
+      db.prepare("UPDATE tasks SET deleted=1 WHERE task_id=? AND deleted=0").run(taskId);
+      return { taskId, workspacePath, dirtyRows: readLegacyPurgeRows(db, "tasks", taskId) };
+    });
+  } catch {
+    return null;
+  }
+}
+
+/** Verify the tombstone under the write lock before clearing its archive flag. */
+export async function clearPurgeTombstoneArchive(
+  root: PurgeTaskSnapshot & { workspacePath: string },
+  clear: () => boolean,
+): Promise<boolean> {
+  try {
+    return await withPurgeIndex(TASKS_INDEX_PATH, true, (db) => {
+      const rows = db
+        .prepare("SELECT " + PURGE_INDEX_COLUMNS + " FROM tasks WHERE task_id=? LIMIT 2")
+        .all(root.taskId) as unknown as PurgeIndexRow[];
+      const row = taskWorkspaceCheck(rows, root.workspacePath);
+      return row.status === "ok" &&
+        row.deleted === 1 &&
+        row.createdAt === root.createdAt &&
+        row.updatedAt === root.updatedAt
+        ? clear()
+        : true;
+    });
+  } catch {
     return false;
   }
 }
@@ -980,7 +1396,97 @@ export async function softDeleteWorkspaceTasks(
 }
 
 /**
- * RETIRE tombstoned rows for sessions the backend can no longer serve
+ * One tasks row the maintenance sweep may want to inspect: its identity and
+ * the workspace attribution the backend's deletion preview needs.
+ */
+export interface MaintenanceTaskRow {
+  taskId: string;
+  workspacePath: string;
+  title: string;
+  archived: boolean;
+}
+
+/**
+ * A row younger than this is never a sweep candidate. A session the store
+ * has not persisted yet (created, first input not sent — the CLI writes the
+ * session row at first input) previews as `not-found` exactly like a lost
+ * one, while its index row is what keeps the project listed: an `includeLive`
+ * sweep run while such a draft is open must not take the row away.
+ */
+const FRESH_TASK_ROW_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Candidate rows for the orphan-index sweep (see
+ * `src/remote/orphan-archive-endpoint.ts` for what makes a row an orphan).
+ *
+ * Default scope is the ARCHIVED rows that are not soft-deleted: those are
+ * exactly the rows the App's archive management offers for permanent
+ * deletion, and the ones that can get stuck at `not-found` forever. With
+ * `includeLive` the VISIBLE rows join the candidates too — useful once the
+ * sweep has proven itself, and it is opt-in because a live row can still
+ * hold a real conversation (the sweep keeps every `alive` verdict anyway).
+ * Rows younger than a day stay out of both (see `FRESH_TASK_ROW_MS`).
+ *
+ * Read-only; any failure yields an empty list rather than an error, so a
+ * broken index cannot masquerade as "nothing to clean" AND cannot fail the
+ * request either — the caller reports the count it got back.
+ */
+export async function maintenanceTaskRows(
+  opts: { includeLive?: boolean } = {},
+  dbPath: string = TASKS_INDEX_PATH,
+): Promise<MaintenanceTaskRow[]> {
+  if (!existsSync(dbPath)) return [];
+  try {
+    const rows = await withSqliteRetry(
+      (con) =>
+        con
+          .prepare(
+            "SELECT task_id AS id, workspace_path AS ws, title AS t, archived AS a " +
+              "FROM tasks WHERE deleted=0 AND coalesce(created_at,0) <= ?" +
+              " AND (archived=1" +
+              (opts.includeLive ? " OR archived=0" : "") +
+              ")",
+          )
+          .all(Date.now() - FRESH_TASK_ROW_MS) as Array<{
+          id: unknown;
+          ws: unknown;
+          t: unknown;
+          a: unknown;
+        }>,
+      dbPath,
+    );
+    const out: MaintenanceTaskRow[] = [];
+    for (const r of rows ?? []) {
+      if (typeof r.id !== "string" || !r.id) continue;
+      if (typeof r.ws !== "string" || !r.ws) continue;
+      out.push({
+        taskId: r.id,
+        workspacePath: r.ws,
+        title: typeof r.t === "string" ? r.t : "",
+        archived: r.a === 1,
+      });
+    }
+    return out;
+  } catch (e) {
+    warn(`tasks-index maintenance scan skipped: ${e instanceof Error ? e.message : String(e)}`);
+    return [];
+  }
+}
+
+function retireTasksOn(con: InstanceType<DatabaseSyncCtor>, ids: readonly string[]): number {
+  if (!ids.length) return 0;
+  return Number(
+    con
+      .prepare(
+        "UPDATE tasks SET archived=1, updated_at=? " +
+          `WHERE task_id IN (${ids.map(() => "?").join(",")}) AND deleted=1`,
+      )
+      .run(Date.now(), ...ids).changes,
+  );
+}
+
+/**
+ * RETIRE tombstones for sessions the backend can no longer serve
  * (physically deleted upstream via the 3.18+ v4 face, or soft-deleted —
  * upstream resume refuses both with "Session not found", so a revival could
  * only ever resurrect a zombie row whose every use fails with sessionEvicted).
@@ -998,18 +1504,7 @@ export async function retireTasks(
   const ids = [...new Set(taskIds)].filter((id) => typeof id === "string" && id);
   if (!ids.length || !existsSync(dbPath)) return 0;
   try {
-    const flipped = await withSqliteRetry(
-      (con) =>
-        Number(
-          con
-            .prepare(
-              "UPDATE tasks SET archived=1, updated_at=? " +
-                `WHERE task_id IN (${ids.map(() => "?").join(",")}) AND deleted=1`,
-            )
-            .run(Date.now(), ...ids).changes,
-        ),
-      dbPath,
-    );
+    const flipped = await withSqliteRetry((con) => retireTasksOn(con, ids), dbPath);
     return flipped ?? 0;
   } catch (e) {
     warn(`tasks-index tombstone retirement skipped: ${e instanceof Error ? e.message : String(e)}`);
@@ -1074,9 +1569,10 @@ export async function workspaceTaskIds(
 }
 
 /**
- * Physically remove tasks rows — ONLY for sessions whose bytes the upstream
- * v4 deletion face has already destroyed (the hard-delete success path). The
- * row would otherwise be a zombie every future reader has to filter around.
+ * Physically remove tasks rows — ONLY for sessions the upstream v4 deletion
+ * face has already destroyed (the hard-delete success path) or reports as
+ * holding no data (`not-found` / `completed`, the orphan sweep). The row
+ * would otherwise be a zombie every future reader has to filter around.
  * Not a general-purpose delete: tombstones (hide) go through softDelete*.
  */
 export async function deleteTaskRows(
@@ -1100,6 +1596,86 @@ export async function deleteTaskRows(
     warn(`tasks-index row removal skipped: ${e instanceof Error ? e.message : String(e)}`);
     return 0;
   }
+}
+
+/**
+ * Inspect whether a workspace is completely invisible (no `deleted=0 AND
+ * archived=0` row) AND still has revivable `deleted=1 AND archived=0`
+ * tombstones. Returns `null` when no workspace revival is needed (the common
+ * path — either ≥1 visible row exists, or there are no revivable tombstones),
+ * else the bounded probe candidate list.
+ */
+function revivableWorkspaceCandidatesOn(
+  con: InstanceType<DatabaseSyncCtor>,
+  workspacePath: string,
+): { candidates: string[] } | null {
+  const visible = con
+    .prepare("SELECT 1 FROM tasks WHERE workspace_path=? AND deleted=0 AND archived=0 LIMIT 1")
+    .get(workspacePath);
+  if (visible !== undefined) return null;
+  const rows = con
+    .prepare("SELECT task_id AS id FROM tasks WHERE workspace_path=? AND deleted=1 AND archived=0")
+    .all(workspacePath) as Array<{ id: unknown }>;
+  if (rows.length === 0) return null;
+  const candidates: string[] = [];
+  for (const r of rows) if (typeof r.id === "string" && r.id) candidates.push(r.id);
+  return { candidates: candidates.slice(0, RETIRE_PROBE_MAX_IDS) };
+}
+
+function readHiddenIdsOn(con: InstanceType<DatabaseSyncCtor>): Set<string> {
+  const rows = con
+    .prepare("SELECT task_id AS id FROM tasks WHERE deleted=1 OR archived=1")
+    .all() as Array<{ id: unknown }>;
+  const out = new Set<string>();
+  for (const r of rows) {
+    if (typeof r.id === "string") out.add(r.id);
+  }
+  return out;
+}
+
+function readOverriddenTitlesOn(con: InstanceType<DatabaseSyncCtor>): Map<string, string> {
+  const rows = con
+    .prepare("SELECT task_id AS id, title AS t FROM tasks WHERE title_overridden=1 AND deleted=0")
+    .all() as Array<{ id: unknown; t: unknown }>;
+  const out = new Map<string, string>();
+  for (const r of rows) {
+    if (typeof r.id === "string" && typeof r.t === "string" && r.t) out.set(r.id, r.t);
+  }
+  return out;
+}
+
+/**
+ * Tasks-index overlays needed by `listSessions`: hidden tombstone ids and
+ * durably user-overridden titles.
+ */
+export interface ListingTaskIndexState {
+  hidden: Set<string>;
+  overriddenTitles: Map<string, string>;
+}
+
+function emptyListingTaskIndexState(): ListingTaskIndexState {
+  return { hidden: new Set(), overriddenTitles: new Map() };
+}
+
+/**
+ * Read hidden ids and overridden titles on a single open SQLite connection,
+ * keeping independent non-busy error degradation. Busy errors reach the shared
+ * retry; on exhaustion the caller reads each overlay independently.
+ */
+function readListingOverlayOn(con: InstanceType<DatabaseSyncCtor>): ListingTaskIndexState {
+  let hidden = new Set<string>();
+  try {
+    hidden = readHiddenIdsOn(con);
+  } catch (e) {
+    if (isBusyError(e)) throw e;
+  }
+  let overriddenTitles = new Map<string, string>();
+  try {
+    overriddenTitles = readOverriddenTitlesOn(con);
+  } catch (e) {
+    if (isBusyError(e)) throw e;
+  }
+  return { hidden, overriddenTitles };
 }
 
 /**
@@ -1148,34 +1724,28 @@ export async function reviveTombstonesOnActivity(
   try {
     const wsPath = opts.workspacePath;
     if (wsPath && opts.probeGone) {
-      // Pre-pass: only when a mass revival is actually imminent (the
-      // workspace is fully invisible) do the candidates matter, so the probe
-      // never costs anything on the common visible-workspace path.
-      const candidates = await withSqliteRetry((con) => {
-        const visible = con
-          .prepare(
-            "SELECT COUNT(*) AS n FROM tasks WHERE workspace_path=? AND deleted=0 AND archived=0",
-          )
-          .get(wsPath) as { n: number } | undefined;
-        if ((visible?.n ?? 0) !== 0) return [] as string[];
-        const rows = con
-          .prepare(
-            "SELECT task_id AS id FROM tasks WHERE workspace_path=? AND deleted=1 AND archived=0",
-          )
-          .all(wsPath) as Array<{ id: unknown }>;
-        const ids: string[] = [];
-        for (const r of rows) if (typeof r.id === "string" && r.id) ids.push(r.id);
-        return ids.slice(0, RETIRE_PROBE_MAX_IDS);
-      }, dbPath);
-      if (candidates?.length) {
+      // Pre-pass (read-only): only when a mass revival is actually imminent
+      // (the workspace is fully invisible and has revivable tombstones) do the
+      // candidates matter, so the common visible-workspace path never takes a
+      // write connection or re-opens the database.
+      const prePass = await withSqliteRetry(
+        (con) => ({ pending: revivableWorkspaceCandidatesOn(con, wsPath) }),
+        dbPath,
+        { readOnly: true },
+      );
+      if (!prePass) return 0;
+      if (!prePass.pending) {
+        if (!opts.taskId) return 0;
+      } else if (prePass.pending.candidates.length > 0) {
         let gone = new Set<string>();
         try {
-          gone = await opts.probeGone(candidates);
+          gone = await opts.probeGone(prePass.pending.candidates);
         } catch {
           gone = new Set(); // no verdict — revive blindly (pre-#376 behavior)
         }
         if (gone.size) await retireTasks([...gone], dbPath);
       }
+      if (!existsSync(dbPath)) return 0;
     }
     const revived = await withSqliteRetry((con) => {
       let flipped = 0;
@@ -1183,10 +1753,10 @@ export async function reviveTombstonesOnActivity(
       if (opts.workspacePath) {
         const visible = con
           .prepare(
-            "SELECT COUNT(*) AS n FROM tasks WHERE workspace_path=? AND deleted=0 AND archived=0",
+            "SELECT 1 FROM tasks WHERE workspace_path=? AND deleted=0 AND archived=0 LIMIT 1",
           )
-          .get(opts.workspacePath) as { n: number } | undefined;
-        if ((visible?.n ?? 0) === 0) {
+          .get(opts.workspacePath);
+        if (visible === undefined) {
           flipped += Number(
             con
               .prepare(
@@ -1216,6 +1786,132 @@ export async function reviveTombstonesOnActivity(
 }
 
 /**
+ * Consolidated tasks-index read for `listSessions`: checks whether a fully
+ * hidden workspace needs tombstone revival, and returns the list-hidden ids
+ * (`deleted=1 OR archived=1`) plus user-overridden titles
+ * (`title_overridden=1 AND deleted=0`).
+ *
+ * Common path (no workspace revival needed — no workspace supplied, ≥1 visible
+ * row exists, or zero revivable `deleted=1 AND archived=0` tombstones): opens
+ * `tasks-index.sqlite` ONCE in read-only mode (no write lock) and closes the
+ * handle before returning.
+ *
+ * Revival path (only when `workspacePath` is supplied, completely invisible,
+ * and has ≥1 revivable tombstone): closes the read-only handle BEFORE awaiting
+ * `probeGone`, then opens a single write connection to retire any gone ids,
+ * re-verify invisibility, revive surviving tombstones, and read the resulting
+ * overlays before closing. Best-effort: never throws.
+ */
+export async function readListingTaskIndex(
+  opts: {
+    workspacePath?: string;
+    probeGone?: (ids: string[]) => Promise<Set<string>>;
+  } = {},
+  dbPath: string = TASKS_INDEX_PATH,
+): Promise<ListingTaskIndexState> {
+  if (!existsSync(dbPath)) return emptyListingTaskIndexState();
+  const wsPath = opts.workspacePath;
+  let firstPass:
+    | { needsRevival: true; candidates: string[] }
+    | { needsRevival: false; state: ListingTaskIndexState }
+    | null;
+  try {
+    firstPass = await withSqliteRetry(
+      (con) => {
+        if (wsPath) {
+          try {
+            const pending = revivableWorkspaceCandidatesOn(con, wsPath);
+            if (pending) return { needsRevival: true as const, candidates: pending.candidates };
+          } catch (e) {
+            if (isBusyError(e)) throw e;
+            warn(
+              `tasks-index tombstone revival skipped: ${e instanceof Error ? e.message : String(e)}`,
+            );
+          }
+        }
+        return { needsRevival: false as const, state: readListingOverlayOn(con) };
+      },
+      dbPath,
+      { readOnly: true },
+    );
+  } catch (e) {
+    if (wsPath) {
+      warn(`tasks-index tombstone revival skipped: ${e instanceof Error ? e.message : String(e)}`);
+    }
+    // After shared retries are exhausted, degrade each overlay independently.
+    return {
+      hidden: await hiddenTaskIds(dbPath),
+      overriddenTitles: await overriddenTaskTitles(dbPath),
+    };
+  }
+  if (!firstPass) return emptyListingTaskIndexState();
+  if (!firstPass.needsRevival) return firstPass.state;
+
+  // Read-only handle is already closed; run async backend probe outside SQLite.
+  let gone = new Set<string>();
+  if (opts.probeGone && firstPass.candidates.length > 0) {
+    try {
+      gone = await opts.probeGone(firstPass.candidates);
+    } catch {
+      gone = new Set(); // no verdict — revive blindly (pre-#376 behavior)
+    }
+  }
+  if (!existsSync(dbPath)) return emptyListingTaskIndexState();
+
+  const goneIds = [...new Set(gone)].filter((id) => typeof id === "string" && id);
+  try {
+    const state = await withSqliteRetry((con) => {
+      if (goneIds.length > 0) {
+        try {
+          retireTasksOn(con, goneIds);
+        } catch (e) {
+          if (isBusyError(e)) throw e;
+          warn(
+            `tasks-index tombstone retirement skipped: ${e instanceof Error ? e.message : String(e)}`,
+          );
+        }
+      }
+      try {
+        const stillVisible = con
+          .prepare(
+            "SELECT 1 FROM tasks WHERE workspace_path=? AND deleted=0 AND archived=0 LIMIT 1",
+          )
+          .get(wsPath!);
+        if (stillVisible === undefined) {
+          con
+            .prepare(
+              "UPDATE tasks SET deleted=0, updated_at=? " +
+                "WHERE workspace_path=? AND deleted=1 AND archived=0",
+            )
+            .run(Date.now(), wsPath!);
+        }
+      } catch (e) {
+        if (isBusyError(e)) throw e;
+        warn(
+          `tasks-index tombstone revival skipped: ${e instanceof Error ? e.message : String(e)}`,
+        );
+      }
+      return readListingOverlayOn(con);
+    }, dbPath);
+    return state ?? emptyListingTaskIndexState();
+  } catch (e) {
+    warn(`tasks-index tombstone revival skipped: ${e instanceof Error ? e.message : String(e)}`);
+    // Revival write could not open/commit (e.g. read-only permissions or lock
+    // exhaustion): still serve the best-effort read-only overlays, matching the
+    // independent hiddenTaskIds / overriddenTaskTitles degradation.
+    try {
+      const fallback = await withSqliteRetry(readListingOverlayOn, dbPath, { readOnly: true });
+      return fallback ?? emptyListingTaskIndexState();
+    } catch {
+      return {
+        hidden: await hiddenTaskIds(dbPath),
+        overriddenTitles: await overriddenTaskTitles(dbPath),
+      };
+    }
+  }
+}
+
+/**
  * Task-ids whose tasks rows are list-hidden (deleted or archived tombstones).
  * The sessions listing consults this BEFORE sorting/pagination so pages stay
  * dense and cursors keep naming the exact next row. Silent best-effort: any
@@ -1225,18 +1921,8 @@ export async function reviveTombstonesOnActivity(
 export async function hiddenTaskIds(dbPath: string = TASKS_INDEX_PATH): Promise<Set<string>> {
   if (!existsSync(dbPath)) return new Set();
   try {
-    const rows = await withSqliteRetry(
-      (con) =>
-        con
-          .prepare("SELECT task_id AS id FROM tasks WHERE deleted=1 OR archived=1")
-          .all() as Array<{ id: unknown }>,
-      dbPath,
-    );
-    const out = new Set<string>();
-    for (const r of rows ?? []) {
-      if (typeof r.id === "string") out.add(r.id);
-    }
-    return out;
+    const out = await withSqliteRetry(readHiddenIdsOn, dbPath, { readOnly: true });
+    return out ?? new Set();
   } catch {
     return new Set();
   }
@@ -1313,25 +1999,14 @@ export async function readTaskTitle(
 export async function overriddenTaskTitles(
   dbPath: string = TASKS_INDEX_PATH,
 ): Promise<Map<string, string>> {
-  const out = new Map<string, string>();
-  if (!existsSync(dbPath)) return out;
+  if (!existsSync(dbPath)) return new Map();
   try {
-    const rows = await withSqliteRetry(
-      (con) =>
-        con
-          .prepare(
-            "SELECT task_id AS id, title AS t FROM tasks WHERE title_overridden=1 AND deleted=0",
-          )
-          .all() as Array<{ id: unknown; t: unknown }>,
-      dbPath,
-    );
-    for (const r of rows ?? []) {
-      if (typeof r.id === "string" && typeof r.t === "string" && r.t) out.set(r.id, r.t);
-    }
+    const out = await withSqliteRetry(readOverriddenTitlesOn, dbPath, { readOnly: true });
+    return out ?? new Map();
   } catch {
     // Best-effort overlay — an unreadable index must not fail the listing.
+    return new Map();
   }
-  return out;
 }
 
 /** One known project workspace, as recorded by the App's tasks index. */

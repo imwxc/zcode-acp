@@ -27,7 +27,8 @@ import {
 import { WebSocketServer } from "ws";
 import { isArchivedSession } from "../archive-store.js";
 
-import { runtimeSpawnParts } from "../runtime.js";
+import { packageLaunch } from "../runtime.js";
+import { packageFile } from "../standalone.js";
 import type { ZcodeAcpServer } from "../server.js";
 import { AGENT_INFO, log, warn } from "../utils.js";
 import type { AdvertisedSession, RemoteBridgeTarget } from "./bridge-target.js";
@@ -36,9 +37,19 @@ import { createFileHandler } from "./file-endpoint.js";
 import { envWithLoginShell } from "./login-shell-env.js";
 import { archiveZcodeSession, createSessionArchiveHandler } from "./session-archive-endpoint.js";
 import { createSessionCloseHandler, retireSession } from "./session-close-endpoint.js";
-import { createSessionDeleteHandler, deleteZcodeSession } from "./session-delete-endpoint.js";
+import {
+  createQueuedPurgeHandler,
+  createSessionDeleteHandler,
+  deleteZcodeSession,
+} from "./session-delete-endpoint.js";
+import { createOrphanArchiveHandler, inspectSessionLiveness } from "./orphan-archive-endpoint.js";
+import { purgeQueuedZcodeSession } from "./purge-executor.js";
 import { createPushTestHandler } from "./push-test-endpoint.js";
-import { createSessionListHandler, listZcodeHistory } from "./session-list-endpoint.js";
+import {
+  createSessionListHandler,
+  listZcodeHistory,
+  liveZcodeSids,
+} from "./session-list-endpoint.js";
 import { createSessionRenameHandler, renameZcodeSession } from "./session-rename-endpoint.js";
 import { createSettingsHandler } from "./settings-endpoint.js";
 import { collectStatus, createStatusHandler, runningZcodeSids } from "./status-endpoint.js";
@@ -83,6 +94,8 @@ const MAX_PORT_PROBES = 100;
 export interface RemoteEndpointHandle {
   /** Actual loopback port the endpoint bound (may differ from config). */
   port: number;
+  purgePending?(): boolean;
+  stopPurgeAdmission?(): void;
   /** Stop the endpoint and unregister from the hub (best-effort). */
   stop(): Promise<void>;
 }
@@ -251,11 +264,32 @@ export function zcodeBridgeTarget(server: ZcodeAcpServer): RemoteBridgeTarget {
     workspaceLabel: () => server.workspaceLabel(),
     collectAdvertisedSessions: () => collectSessions(server),
     collectSessionStatuses: () => collectStatus(server).sessions,
-    closeSession: (sessionId, opts) => retireSession(server, sessionId, opts),
+    closeSession: async (sessionId, opts) => {
+      const outcome = await retireSession(server, sessionId, opts);
+      if ("error" in outcome) {
+        if (outcome.error === "held") return { error: "running" };
+        return { error: outcome.error };
+      }
+      return outcome;
+    },
     archiveSession: (sessionId, archive) => archiveZcodeSession(server, sessionId, archive),
     listHistorySessions: (query) => listZcodeHistory(server, query),
     renameSession: (sessionId, title) => renameZcodeSession(server, sessionId, title),
-    deleteSession: (sessionId, opts) => deleteZcodeSession(server, sessionId, opts.purge),
+    deleteSession: (sessionId, opts, checkLive) =>
+      deleteZcodeSession(server, sessionId, opts.purge, checkLive),
+    purgeQueuedSession: (request, checkLive) => {
+      if (!checkLive)
+        return Promise.resolve({ kind: "store_unavailable", error: "hub liveness unavailable" });
+      return purgeQueuedZcodeSession(
+        server,
+        request,
+        server.serveMode ? process.cwd() : server.projectCwd(),
+        checkLive,
+      );
+    },
+    queuedPurgeGeneration: () => server.backendGeneration,
+    collectPurgeLiveSessionIds: () => [...liveZcodeSids(server)],
+    inspectSessions: (items) => inspectSessionLiveness(server, items),
   };
 }
 
@@ -293,7 +327,59 @@ export async function startBridgeEndpoint(
   // Capability-gated routes (ADR-0040): mounted only for an engine that
   // advertises the operation — otherwise the path falls through to 404.
   const sessionRenameHandler = target.renameSession ? createSessionRenameHandler(target) : null;
-  const sessionDeleteHandler = target.deleteSession ? createSessionDeleteHandler(target) : null;
+  // This is a registry precheck, not a reservation against future activity.
+  // The guarded backend execute still verifies runtime presence and revision.
+  const checkPurgeLive = async (ids: readonly string[]): Promise<boolean> => {
+    for (let at = 0; at < ids.length; at += 64) {
+      const reply = await fetch("http://127.0.0.1:" + config.hubPort + "/api/projects/purge-live", {
+        method: "POST",
+        headers: {
+          authorization: "Bearer " + config.token,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ ids: ids.slice(at, at + 64) }),
+        signal: AbortSignal.timeout(3000),
+      });
+      const value = (await reply.json()) as { live?: unknown } | null;
+      if (!reply.ok || typeof value?.live !== "boolean")
+        throw new Error("hub liveness unavailable");
+      if (value.live) return true;
+    }
+    return false;
+  };
+  let purgeRelays = 0;
+  let acceptingPurges = true;
+  async function trackPurge<T>(run: () => Promise<T>): Promise<T> {
+    purgeRelays++;
+    try {
+      return await run();
+    } finally {
+      purgeRelays--;
+    }
+  }
+  const sessionDeleteHandler = target.deleteSession
+    ? createSessionDeleteHandler(
+        {
+          ...target,
+          deleteSession: async (id, opts, check) => {
+            if (!opts.purge) return target.deleteSession!(id, opts, check);
+            if (!acceptingPurges) return { code: 503, body: "bridge shutting down" };
+            return trackPurge(() => target.deleteSession!(id, opts, check));
+          },
+        },
+        checkPurgeLive,
+      )
+    : null;
+  const queuedPurgeHandler = target.purgeQueuedSession
+    ? createQueuedPurgeHandler(
+        (request) =>
+          acceptingPurges
+            ? trackPurge(() => target.purgeQueuedSession!(request, checkPurgeLive))
+            : Promise.resolve({ kind: "store_unavailable", error: "bridge shutting down" }),
+        config.token,
+      )
+    : null;
+  const orphanArchiveHandler = target.inspectSessions ? createOrphanArchiveHandler(target) : null;
   const sessionListHandler = createSessionListHandler(target);
 
   const httpServer = createServer((req, res) => {
@@ -302,6 +388,7 @@ export async function startBridgeEndpoint(
     const archiveMatch = path.match(/^\/sessions\/([^/]+)\/(archive|unarchive)$/);
     const renameMatch = path.match(/^\/sessions\/([^/]+)\/rename$/);
     const deleteMatch = path.match(/^\/sessions\/([^/]+)\/delete$/);
+    const queuedPurgeMatch = path.match(/^\/sessions\/([^/]+)\/purge-queued$/);
     // Settings lives under a prefix so the routes above stay unambiguous, and
     // so the hub can strip the same prefix when it re-serves them (ADR-0025).
     if (path === "/acp") acpHttpHandler(req, res);
@@ -320,6 +407,10 @@ export async function startBridgeEndpoint(
       sessionRenameHandler(req, res, renameMatch[1]!);
     } else if (deleteMatch && sessionDeleteHandler) {
       sessionDeleteHandler(req, res, deleteMatch[1]!);
+    } else if (queuedPurgeMatch && queuedPurgeHandler) {
+      queuedPurgeHandler(req, res, queuedPurgeMatch[1]!);
+    } else if (path === "/sessions/orphan-archives" && orphanArchiveHandler) {
+      orphanArchiveHandler(req, res);
     } else if (path === "/sessions") sessionListHandler(req, res);
     else {
       res.writeHead(404, { "Content-Type": "text/plain" });
@@ -368,17 +459,6 @@ export async function startBridgeEndpoint(
   let unexpectedStatus: number | null = null;
   let spawnThrottledUntil = 0;
 
-  // The incubated TUI tree this bridge belongs to (ZCODE_ACP_TUI_CLI_PID —
-  // the .command script's $$, exec'd into the CLI): lets the hub's instance
-  // shutdown tear the whole window down, not just this leaf bridge. Serve
-  // origin only — an editor bridge inheriting the var from a TUI-launched
-  // shell must never name another tree.
-  const tuiPidRaw = Number.parseInt((process.env.ZCODE_ACP_TUI_CLI_PID ?? "").trim(), 10);
-  const tuiPid =
-    config.origin === "serve" && Number.isInteger(tuiPidRaw) && tuiPidRaw > 1
-      ? tuiPidRaw
-      : undefined;
-
   // Read ONCE, at startup: this is the code this process is running, and it
   // must not drift if a rebuild lands while the bridge lives — that drift is
   // exactly what the hub's reuse check needs to see.
@@ -405,7 +485,11 @@ export async function startBridgeEndpoint(
     // Engine kind, fixed for this bridge process at startup (ADR-0040). A hub
     // that does not know the field ignores it.
     backendKind: target.backendKind,
-    ...(tuiPid !== undefined ? { tuiPid } : {}),
+    ...(target.purgeQueuedSession && {
+      queuedPurgeVersion: 1,
+      queuedPurgeBackendGeneration: target.queuedPurgeGeneration?.(),
+      purgeLiveSessionIds: target.collectPurgeLiveSessionIds?.(),
+    }),
     // Hub-incubation correlation (ADR-0016/0017): the hub generates a nonce
     // per spawn and matches its registration poll against it — several
     // incubations can race for one workspace, and without this one's poll
@@ -424,8 +508,11 @@ export async function startBridgeEndpoint(
 
   const spawnHub = async (): Promise<void> => {
     try {
-      // dist/remote/endpoint.js → dist/bin/hub.js (one level up, then bin/).
-      const hubJs = fileURLToPath(new URL("../bin/hub.js", import.meta.url));
+      // The hub entry of this package — the compiled executable when this
+      // launch may use one, else dist/bin/hub.js on disk.
+      const launch = packageLaunch(
+        packageFile("dist/bin/hub.js", fileURLToPath(new URL("../bin/hub.js", import.meta.url))),
+      );
       // The hub is detached and long-lived; it spawns the terminal windows,
       // serve bridges and (through them) the backends. If IT starts with a
       // bare launchd PATH, every one of those inherits it and a remotely
@@ -433,13 +520,14 @@ export async function startBridgeEndpoint(
       // environment here, once, at the root of the tree. Awaited (async probe)
       // so this bridge's own event loop never freezes for the probe's timeout.
       const shellEnv = await envWithLoginShell();
-      const child = spawn(...runtimeSpawnParts(hubJs), {
+      const child = spawn(launch.command, launch.args, {
         detached: true,
         // Surface the daemon's stderr through the bridge's diagnostics — a
         // detached "ignore" pipe silently eats startup failures.
         stdio: ["ignore", "ignore", "pipe"],
         env: {
           ...shellEnv,
+          ...launch.env,
           ZCODE_ACP_HUB_PORT: String(config.hubPort),
           ZCODE_ACP_HUB_HOST: config.hubHost,
           ZCODE_ACP_REMOTE_TOKEN: config.token,
@@ -600,7 +688,12 @@ export async function startBridgeEndpoint(
 
   return {
     port,
+    purgePending: () => purgeRelays > 0,
+    stopPurgeAdmission: () => {
+      acceptingPurges = false;
+    },
     async stop(): Promise<void> {
+      acceptingPurges = false;
       stopped = true;
       clearInterval(heartbeat);
       try {

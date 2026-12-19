@@ -413,10 +413,57 @@ function entitledBuiltinProviders(): Set<string> {
 }
 
 /**
+ * The official individual coding plans for a machine whose built-in table the
+ * bridge cannot find (a PATH install without the desktop bundle —
+ * `builtinProviderEnv` derives nothing from a bin link): the two rules the
+ * shipped table carries, under the provider ids the CLI records a login.
+ */
+const FROZEN_CODING_PLAN_PROVIDERS: ReadonlyArray<{
+  providerId: string;
+  family: CodingPlanFamily;
+}> = [
+  { providerId: "account:zai-individual-coding-plan", family: "zai" },
+  { providerId: "account:bigmodel-individual-coding-plan", family: "bigmodel" },
+];
+
+/** The table's individual coding-plan rules; the frozen official pair when no table is found. */
+function standaloneCodingPlanProviders(): Array<{ providerId: string; family: CodingPlanFamily }> {
+  const rules = readBuiltinTable()?.table.config?.providerConfigRules?.providerRules;
+  if (!rules) return [...FROZEN_CODING_PLAN_PROVIDERS];
+  const out: Array<{ providerId: string; family: CodingPlanFamily }> = [];
+  for (const rule of rules) {
+    const access = rule.config?.access;
+    const family = access?.accountType;
+    if (
+      access?.type !== "zhipu-account" ||
+      access.mode !== "individual-coding-plan" ||
+      !family ||
+      !isCodingPlanFamily(family)
+    )
+      continue;
+    out.push({ providerId: rule.providerId, family });
+  }
+  return out;
+}
+
+/** ZCode CLI writes the provider identity and auth source after resolving the plan at login. */
+function standaloneOAuthCodingPlanFamily(): CodingPlanFamily | undefined {
+  const store = readCredentialStoreSync();
+  const matches: CodingPlanFamily[] = [];
+  for (const { providerId, family } of standaloneCodingPlanProviders()) {
+    const key = `account-provider:${providerId}`;
+    if (store[`${key}:auth-source`] !== "oauth" || !store[`${key}:identity`]?.trim()) continue;
+    if (codingPlanLoginToken(store, family)) matches.push(family);
+  }
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
+/**
  * Coding-plan families whose 3.15+ desktop connection is an active OAuth
  * individual coding plan (`setting.json` `providerFamilyConnectionSelections`
  * + an `oauth:<family>:access_token` in the credential store, not switched to
- * `apiKey` mode in `modelProviderFamilyModes`).
+ * `apiKey` mode in `modelProviderFamilyModes`). On a CLI-only install, use
+ * the standalone connection when it identifies a single plan.
  */
 function oauthSelectedCodingPlanFamilies(
   credsDir = path.dirname(ZCODE_CREDS_PATH),
@@ -435,8 +482,12 @@ function oauthSelectedCodingPlanFamilies(
       if (!isCodingPlanFamily(family) || !hasOAuthLogin(family)) continue;
       out.add(family);
     }
-  } catch {
-    // setting.json absent (headless-only) — nothing to infer
+  } catch (error) {
+    // A malformed or unreadable Desktop preference may contain an explicit selection.
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      const family = standaloneOAuthCodingPlanFamily();
+      if (family) out.add(family);
+    }
   }
   return out;
 }

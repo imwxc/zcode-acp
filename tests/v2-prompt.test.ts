@@ -18,13 +18,17 @@ import type { ServerRequest, ZcodeBackend } from "../src/backend/client.js";
 import type { ZcodeEvent, ZcodeMessage } from "../src/backend/types.js";
 import { dispatchEvent } from "../src/handlers/dispatch.js";
 import { compact } from "../src/handlers/extensions.js";
+import { setTurnRateIntervalMsForTests } from "../src/handlers/session.js";
 import {
   handleAskUserQuestion,
   resendPendingInteractions,
 } from "../src/handlers/server-requests.js";
 import { messages } from "../src/i18n.js";
+import { isClosedSessionId } from "../src/closed-sessions.js";
 import { faceOf } from "../src/remote/client-handle.js";
+import { retireSession, setForceSettleMsForTests } from "../src/remote/session-close-endpoint.js";
 import { ZcodeAcpServer } from "../src/server.js";
+import { lookupPromptKey } from "../src/v2/prompt-keys.js";
 import {
   conversationOf,
   hasQueuedInput,
@@ -42,6 +46,13 @@ import {
 import { noteV2TurnClocks, V2StateStore } from "../src/v2/state.js";
 import { connect, connectV2, faces, type TestClient } from "./v2-helpers.js";
 
+// The lazy-create cases open a real `session/new`; on a machine with the
+// desktop bundle that response waits for the cold catalog probe, which spawns
+// a backend (tests/session-lazy.test.ts stubs it for the same reason).
+vi.mock("../src/config/initial-model-catalog.js", () => ({
+  probeInitialModelCatalog: vi.fn(async () => null),
+}));
+
 const SESSION = "sess_v2";
 const ZSID = "zs_v2";
 
@@ -51,8 +62,11 @@ interface V4Reply {
 }
 
 interface FakeOptions {
+  onCreate?: () => Promise<void>;
+  beforeSubscribeReply?: () => Promise<void> | undefined;
+  beforeSendAck?: () => Promise<void>;
   /** Events pushed synchronously when the prompt's session/send is accepted. */
-  onSend?: () => ZcodeEvent[];
+  onSend?: (content: string) => ZcodeEvent[];
   messages?: () => ZcodeMessage[];
   /** Backend → bridge requests served once, after the prompt's send is accepted. */
   serverRequests?: ServerRequest[];
@@ -64,11 +78,12 @@ interface FakeOptions {
     payload: Record<string, unknown>,
     envelope: Record<string, unknown>,
     push: (e: ZcodeEvent[]) => void,
-  ) => V4Reply;
+  ) => V4Reply | Promise<V4Reply>;
 }
 
 function fakeBackend(opts: FakeOptions = {}) {
   const calls: string[] = [];
+  const sends: string[] = [];
   const v4Commands: Array<{ type: string; payload: Record<string, unknown>; commandId: unknown }> =
     [];
   const log: ZcodeEvent[] = [];
@@ -99,10 +114,15 @@ function fakeBackend(opts: FakeOptions = {}) {
     request: async (_id: number, method: string, params: Record<string, unknown> = {}) => {
       calls.push(method);
       switch (method) {
+        case "session/create":
+          await opts.onCreate?.();
+          return { result: { session: { sessionId: ZSID } } };
         case "workspace/updateProviderRegistry":
         case "session/resume":
           return { result: {} };
-        case "session/subscribe":
+        case "session/subscribe": {
+          const holdReply = opts.beforeSubscribeReply?.();
+          if (holdReply) await holdReply;
           return {
             result: {
               eventSeq: seq,
@@ -111,6 +131,7 @@ function fakeBackend(opts: FakeOptions = {}) {
                 : {}),
             },
           };
+        }
         case "session/read":
           return { result: { projection: { status: "idle", contextUsed: 0 }, settings: {} } };
         case "session/messages":
@@ -123,8 +144,9 @@ function fakeBackend(opts: FakeOptions = {}) {
           return { error: { message: "backend reader exited" } };
         case "session/send": {
           if (opts.sendError) return { error: opts.sendError };
+          if (opts.beforeSendAck) await opts.beforeSendAck();
           pendingRequests.push(...(opts.serverRequests ?? []));
-          if (opts.onSend) push(opts.onSend());
+          if (opts.onSend) push(opts.onSend(params.content as string));
           return { result: { accepted: true } };
         }
         case "v4/conversation/subscribe":
@@ -152,7 +174,7 @@ function fakeBackend(opts: FakeOptions = {}) {
           return { error: { message: `unhandled ${method}` } };
       }
     },
-    send: () => undefined,
+    send: (method: string) => sends.push(method),
     pollServerRequests: () => pendingRequests.splice(0),
     requeueServerRequests: (reqs: ServerRequest[]) => pendingRequests.unshift(...reqs),
     sendReply: (id: number, result: unknown) => replies.push({ id, result }),
@@ -167,6 +189,7 @@ function fakeBackend(opts: FakeOptions = {}) {
   return {
     backend,
     calls,
+    sends,
     v4Commands,
     replies,
     push,
@@ -202,11 +225,44 @@ function plainTurn(ev: ReturnType<typeof fakeBackend>["ev"], text = "hello reply
   ];
 }
 
+function hold() {
+  let release!: () => void;
+  const untilReleased = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return { untilReleased, release };
+}
+
+/** Write a prompt while the backend is gated. Start polling only after release. */
+async function sendPrompt(client: TestClient, id: number, params: Record<string, unknown>) {
+  await client.send({ jsonrpc: "2.0", id, method: "session/prompt", params });
+  return () =>
+    vi.waitFor(
+      () => {
+        const response = client.received.find((message) => message.id === id);
+        expect(response).toBeDefined();
+        return response!;
+      },
+      { timeout: 5_000 },
+    );
+}
+
+function queueAccepted(envelope: Record<string, unknown>): V4Reply {
+  return {
+    result: {
+      commandId: envelope.commandId,
+      status: "accepted",
+      result: { type: "inputAccepted", delivery: "queue", inputId: envelope.commandId },
+    },
+  };
+}
+
 beforeEach(() => {
   vi.stubEnv("ZCODE_ACP_LANG", "en");
 });
 
 afterEach(() => {
+  setForceSettleMsForTests(3_000);
   vi.unstubAllEnvs();
   resetV4TrackerForTests();
 });
@@ -452,11 +508,18 @@ describe("v2 session/prompt on an idle session", () => {
     const server = setup(fake.backend);
     const client = await attachedClient(server);
 
-    const response = await client.request("session/prompt", {
+    const prompt = {
       sessionId: SESSION,
       prompt: [{ type: "text", text: "/compact" }],
-    });
+      idempotencyKey: "manual-compact",
+    };
+    const response = await client.request("session/prompt", prompt);
     expect(response.error).toBeUndefined();
+    expect(response.result).toEqual({ messageId: expect.stringMatching(/^uprompt_/) });
+    expect((await client.request("session/prompt", prompt)).result).toEqual({
+      ...(response.result as { messageId: string }),
+      _meta: { zcode: { duplicate: true } },
+    });
     await vi.waitFor(() => {
       const texts = client
         .sessionUpdates(SESSION)
@@ -478,7 +541,7 @@ describe("v2 session/prompt on an idle session", () => {
     // the timeout line, under the status line's message id.
     expect(texts[0]).toBe(messages().slashCompacting);
     expect(texts.at(-1)).toBe(messages().slashCompactTimeout);
-    expect(fake.calls).toContain("session/compact");
+    expect(fake.calls.filter((method) => method === "session/compact")).toHaveLength(1);
   });
 
   it("surfaces a failure before the send as the request's error", async () => {
@@ -542,27 +605,428 @@ describe("v2 session/prompt on an idle session", () => {
     expect(fake.calls).not.toContain("session/send");
   });
 
-  it("recognizes an idempotency key: a retried prompt answers the same id and is not inserted again", async () => {
-    const fake = fakeBackend({ onSend: () => plainTurn(fake.ev) });
+  it.each(["retry-key-1", "__proto__", "constructor", "toString"])(
+    "remembers the opaque key %s",
+    async (idempotencyKey) => {
+      const fake = fakeBackend({ onSend: () => plainTurn(fake.ev) });
+      const server = setup(fake.backend);
+      const client = await attachedClient(server);
+      const params = {
+        sessionId: SESSION,
+        prompt: [{ type: "text", text: "hello" }],
+        idempotencyKey,
+      };
+      const first = await client.request("session/prompt", params);
+      expect(first.result).toEqual({
+        messageId: "msg_1",
+        _meta: { zcode: { delivery: "started" } },
+      });
+      await vi.waitFor(() =>
+        expect(
+          client.updateKinds(SESSION).filter((k) => k === "state_update").length,
+        ).toBeGreaterThanOrEqual(2),
+      );
+      const second = await client.request("session/prompt", params);
+      expect(second.result).toEqual({
+        messageId: "msg_1",
+        _meta: { zcode: { duplicate: true } },
+      });
+      expect(fake.calls.filter((c) => c === "session/send")).toHaveLength(1);
+    },
+  );
+});
+
+describe("native V2 prompt retries", () => {
+  it("joins a keyed first prompt both during lazy create and through an alias after mapping", async () => {
+    const create = hold();
+    const fake = fakeBackend({ onCreate: () => create.untilReleased });
+    const server = new ZcodeAcpServer();
+    server.backend = fake.backend;
+    const owner = await connectV2(server);
+    const retry = await connectV2(server);
+    const newSession = await owner.request("session/new", { cwd: process.cwd(), mcpServers: [] });
+    expect(newSession.error).toBeUndefined();
+    const { sessionId } = newSession.result as { sessionId: string };
+    const params = {
+      sessionId,
+      prompt: [{ type: "text", text: "hello" }],
+      idempotencyKey: "initial",
+    };
+
+    try {
+      expect(server.pendingSessions.has(sessionId)).toBe(true);
+      expect(fake.calls).not.toContain("session/create");
+      const first = await sendPrompt(owner, 100, params);
+      await vi.waitFor(() => expect(fake.calls).toContain("session/create"), { timeout: 5_000 });
+      const beforeMapping = await sendPrompt(retry, 101, params);
+      await retry.request("_zcode/ping", {});
+      expect(server.resolveSid(sessionId)).toBeUndefined();
+
+      create.release();
+      await vi.waitFor(() => expect(fake.calls).toContain("session/send"), { timeout: 5_000 });
+      expect(server.resolveSid(sessionId)).toBe(ZSID);
+      const alias = "alias-for-lazy";
+      server.registerSession(alias, ZSID);
+      const afterMapping = await sendPrompt(retry, 102, { ...params, sessionId: alias });
+      await retry.request("_zcode/ping", {});
+
+      fake.push(plainTurn(fake.ev));
+      expect((await first()).result).toEqual({
+        messageId: "msg_1",
+        _meta: { zcode: { delivery: "started" } },
+      });
+      const duplicate = { messageId: "msg_1", _meta: { zcode: { duplicate: true } } };
+      expect((await beforeMapping()).result).toEqual(duplicate);
+      expect((await afterMapping()).result).toEqual(duplicate);
+      expect((await owner.request("session/prompt", params)).result).toEqual(duplicate);
+      expect(fake.calls.filter((method) => method === "session/create")).toHaveLength(1);
+      expect(fake.calls.filter((method) => method === "session/send")).toHaveLength(1);
+      expect(fake.v4Commands).toHaveLength(0);
+      expect(owner.updateKinds(sessionId).filter((kind) => kind === "user_message")).toHaveLength(
+        1,
+      );
+      expect(server.clients.holdersOf(server.sessionAliases(sessionId))).toHaveLength(1);
+    } finally {
+      create.release();
+      server.dispose();
+    }
+  }, 15_000);
+
+  it("shares a first prompt's pre-send cancellation and lets the same key retry", async () => {
+    const subscribe = hold();
+    let waitingToSend = false;
+    const server = new ZcodeAcpServer();
+    const fake = fakeBackend({
+      beforeSubscribeReply: () => {
+        if (!server.pendingTurns.size) return;
+        waitingToSend = true;
+        return subscribe.untilReleased;
+      },
+      onSend: () => plainTurn(fake.ev),
+    });
+    server.backend = fake.backend;
+    const owner = await connectV2(server);
+    const retry = await connectV2(server);
+    const session = await owner.request("session/new", { cwd: process.cwd(), mcpServers: [] });
+    expect(session.error).toBeUndefined();
+    const { sessionId } = session.result as { sessionId: string };
+    const params = {
+      sessionId,
+      prompt: [{ type: "text", text: "hello" }],
+      idempotencyKey: "cancel-first",
+    };
+
+    try {
+      const first = await sendPrompt(owner, 100, params);
+      await vi.waitFor(() => expect(waitingToSend).toBe(true), { timeout: 5_000 });
+      expect(server.resolveSid(sessionId)).toBe(ZSID);
+      const overlapping = await sendPrompt(retry, 101, params);
+      await retry.request("_zcode/ping", {});
+      await owner.send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } });
+      await vi.waitFor(() =>
+        expect([...server.pendingTurns.values()]).toEqual([
+          expect.objectContaining({ zcodeSid: ZSID, cancelled: true }),
+        ]),
+      );
+      subscribe.release();
+
+      const cancelled = await first();
+      expect(fake.calls).not.toContain("session/send");
+      expect(cancelled.result).toBeUndefined();
+      expect(cancelled.error).toMatchObject({
+        code: -32603,
+        data: { type: "zcode_prompt_failed", reasonCode: "cancelledBeforeSend" },
+      });
+      expect((await overlapping()).error).toEqual(cancelled.error);
+      expect(lookupPromptKey(ZSID, params.idempotencyKey)).toBeUndefined();
+
+      const resubmitted = await sendPrompt(retry, 102, params);
+      expect((await resubmitted()).result).toEqual({
+        messageId: "msg_1",
+        _meta: { zcode: { delivery: "started" } },
+      });
+      expect((await owner.request("session/prompt", params)).result).toEqual({
+        messageId: "msg_1",
+        _meta: { zcode: { duplicate: true } },
+      });
+      expect(fake.calls.filter((method) => method === "session/send")).toHaveLength(1);
+    } finally {
+      subscribe.release();
+      server.dispose();
+    }
+  }, 15_000);
+
+  it("keeps a distinct key retryable after preemption during lazy creation", async () => {
+    const create = hold();
+    const subscribe = hold();
+    const server = new ZcodeAcpServer();
+    const sent: string[] = [];
+    let waitingToSend = false;
+    const fake = fakeBackend({
+      onCreate: () => create.untilReleased,
+      beforeSubscribeReply: () => {
+        if (!server.pendingTurns.size) return;
+        waitingToSend = true;
+        return subscribe.untilReleased;
+      },
+      onSend: (content) => {
+        sent.push(content);
+        const id = String(sent.length);
+        return [
+          fake.ev("turn.started", id, {
+            messageId: `msg_${id}`,
+            foregroundExecutionId: `fx_${id}`,
+            input: content,
+          }),
+          fake.ev("model.streaming", id, {
+            kind: "text_delta",
+            delta: "hello reply",
+            assistantMessageId: `reply_${id}`,
+          }),
+          fake.ev("turn.completed", id, { resultType: "success" }),
+        ];
+      },
+    });
+    server.backend = fake.backend;
+    const pipelineStarts = vi.spyOn(server, "applySandboxFlip");
+    const owner = await connectV2(server);
+    const other = await connectV2(server);
+    const session = await owner.request("session/new", { cwd: process.cwd(), mcpServers: [] });
+    expect(session.error).toBeUndefined();
+    const { sessionId } = session.result as { sessionId: string };
+    const requests = ["preempt-first", "preempt-second"].map((idempotencyKey) => ({
+      sessionId,
+      prompt: [{ type: "text", text: idempotencyKey }],
+      idempotencyKey,
+    }));
+
+    try {
+      const first = await sendPrompt(owner, 100, requests[0]!);
+      await vi.waitFor(() => expect(fake.calls).toContain("session/create"), { timeout: 5_000 });
+      const second = await sendPrompt(other, 101, requests[1]!);
+      await vi.waitFor(() => expect(pipelineStarts).toHaveBeenCalledTimes(2));
+      expect(server.resolveSid(sessionId)).toBeUndefined();
+      create.release();
+      await vi.waitFor(
+        () => {
+          expect(waitingToSend).toBe(true);
+          expect([...server.pendingTurns.values()].some((turn) => turn.cancelled)).toBe(true);
+        },
+        { timeout: 5_000 },
+      );
+      expect(sent).toHaveLength(0);
+      subscribe.release();
+
+      const responses = await Promise.all([first(), second()]);
+      expect(sent).toHaveLength(1);
+      const winner = requests.findIndex((request) => request.idempotencyKey === sent[0]);
+      expect(winner).not.toBe(-1);
+      const lost = 1 - winner;
+      expect(responses[winner]!.result).toMatchObject({ messageId: "msg_1" });
+      expect(responses[lost]!.result).toBeUndefined();
+      expect(responses[lost]!.error).toMatchObject({
+        code: -32603,
+        data: { reasonCode: "cancelledBeforeSend" },
+      });
+      const retryParams = requests[lost]!;
+      expect(lookupPromptKey(ZSID, retryParams.idempotencyKey)).toBeUndefined();
+      await vi.waitFor(() => expect(server.pendingTurns.size).toBe(0), { timeout: 5_000 });
+      const retry = await sendPrompt(owner, 102, retryParams);
+      expect((await retry()).result).toMatchObject({ messageId: "msg_2" });
+      expect(sent).toEqual([requests[winner]!.idempotencyKey, retryParams.idempotencyKey]);
+      expect(fake.calls.filter((method) => method === "session/create")).toHaveLength(1);
+    } finally {
+      create.release();
+      subscribe.release();
+      server.dispose();
+    }
+  }, 15_000);
+
+  it("remembers a send that was accepted while cancellation raced its ACK", async () => {
+    const ack = hold();
+    const fake = fakeBackend({ beforeSendAck: () => ack.untilReleased });
     const server = setup(fake.backend);
-    const client = await attachedClient(server);
+    const owner = await attachedClient(server);
     const params = {
       sessionId: SESSION,
       prompt: [{ type: "text", text: "hello" }],
-      idempotencyKey: "retry-key-1",
+      idempotencyKey: "cancel-after-send",
     };
-    const first = await client.request("session/prompt", params);
-    await vi.waitFor(() =>
-      expect(
-        client.updateKinds(SESSION).filter((k) => k === "state_update").length,
-      ).toBeGreaterThanOrEqual(2),
-    );
-    const second = await client.request("session/prompt", params);
-    expect(second.result).toMatchObject({
-      messageId: (first.result as { messageId: string }).messageId,
-    });
-    expect(fake.calls.filter((c) => c === "session/send")).toHaveLength(1);
+
+    try {
+      const first = await sendPrompt(owner, 100, params);
+      await vi.waitFor(() => expect(fake.calls).toContain("session/send"));
+      await owner.send({
+        jsonrpc: "2.0",
+        method: "session/cancel",
+        params: { sessionId: SESSION },
+      });
+      await vi.waitFor(() =>
+        expect([...server.pendingTurns.values()]).toEqual([
+          expect.objectContaining({ zcodeSid: ZSID, cancelled: true }),
+        ]),
+      );
+      ack.release();
+
+      const accepted = await first();
+      expect(accepted.error).toBeUndefined();
+      expect(accepted.result).toEqual({ messageId: expect.stringMatching(/^uprompt_/) });
+      expect((await owner.request("session/prompt", params)).result).toEqual({
+        ...(accepted.result as { messageId: string }),
+        _meta: { zcode: { duplicate: true } },
+      });
+      expect(fake.calls.filter((method) => method === "session/send")).toHaveLength(1);
+    } finally {
+      ack.release();
+      server.dispose();
+    }
   });
+
+  it("shares a held queue ACK across connections while other keys and sessions progress", async () => {
+    const ack = hold();
+    const fake = fakeBackend({
+      v4: async (_type, payload, envelope) => {
+        if (payload.text === "held input") await ack.untilReleased;
+        return queueAccepted(envelope);
+      },
+    });
+    const server = setup(fake.backend);
+    const owner = await attachedClient(server);
+    const retry = await connectV2(server);
+    const disconnecting = await connectV2(server);
+    const disconnectedHandle = server.clients.v2Handles()[2]!;
+    const otherSession = "other-session";
+    server.registerSession(otherSession, "other-backend");
+    server.pendingTurns.set("current", { zcodeSid: ZSID, cancelled: false });
+    server.pendingTurns.set("other-current", { zcodeSid: "other-backend", cancelled: false });
+    const params = {
+      sessionId: SESSION,
+      prompt: [{ type: "text", text: "held input" }],
+      idempotencyKey: "queue-retry",
+    };
+
+    try {
+      const first = await sendPrompt(owner, 100, params);
+      await vi.waitFor(() => expect(fake.v4Commands).toHaveLength(1));
+      const second = await sendPrompt(retry, 101, params);
+      await disconnecting.send({ jsonrpc: "2.0", id: 100, method: "session/prompt", params });
+      await disconnecting.request("_zcode/ping", {});
+      disconnecting.close();
+      await vi.waitFor(() => expect(server.clients.v2Handles()).not.toContain(disconnectedHandle));
+      expect(server.clients.holdersOf([SESSION])).toHaveLength(1);
+
+      const independent = await retry.request("session/prompt", {
+        ...params,
+        prompt: [{ type: "text", text: "other key" }],
+        idempotencyKey: "other-key",
+      });
+      const crossSession = await retry.request("session/prompt", {
+        ...params,
+        sessionId: otherSession,
+        prompt: [{ type: "text", text: "other session" }],
+      });
+      ack.release();
+
+      const commandId = fake.v4Commands[0]!.commandId;
+      const messageId = `uprompt_${commandId}`;
+      expect((await first()).result).toEqual({
+        messageId,
+        _meta: { zcode: { delivery: "queued", queueItemId: `queue_${commandId}` } },
+      });
+      const duplicate = { messageId, _meta: { zcode: { duplicate: true } } };
+      expect((await second()).result).toEqual(duplicate);
+      expect((await owner.request("session/prompt", params)).result).toEqual(duplicate);
+      expect(independent.result).toMatchObject({ _meta: { zcode: { delivery: "queued" } } });
+      expect(crossSession.result).toMatchObject({ _meta: { zcode: { delivery: "queued" } } });
+      expect(fake.v4Commands.map((command) => command.payload.text)).toEqual([
+        "held input",
+        "other key",
+        "other session",
+      ]);
+      expect(server.clients.holdersOf([SESSION])).toHaveLength(2);
+      expect(disconnectedHandle.attached.has(SESSION)).toBe(false);
+      expect(owner.updateKinds(SESSION)).not.toContain("user_message");
+    } finally {
+      ack.release();
+      server.dispose();
+    }
+  }, 15_000);
+
+  it("shares the original failure and allows a later retry to submit", async () => {
+    const ack = hold();
+    const fake = fakeBackend({
+      v4: async (_type, _payload, envelope) => {
+        if (fake.v4Commands.length > 1) return queueAccepted(envelope);
+        await ack.untilReleased;
+        return { result: { status: "failed", reasonCode: "inputRejected", message: "try again" } };
+      },
+    });
+    const server = setup(fake.backend);
+    const owner = await attachedClient(server);
+    const retry = await connectV2(server);
+    server.pendingTurns.set("current", { zcodeSid: ZSID, cancelled: false });
+    const params = {
+      sessionId: SESSION,
+      prompt: [{ type: "text", text: "retry after rejection" }],
+      idempotencyKey: "retry-after-error",
+    };
+
+    try {
+      const first = await sendPrompt(owner, 100, params);
+      await vi.waitFor(() => expect(fake.v4Commands).toHaveLength(1));
+      const second = await sendPrompt(retry, 101, params);
+      await retry.request("_zcode/ping", {});
+      ack.release();
+      const failed = await first();
+      expect(failed.error).toMatchObject({ code: -32603, data: { reasonCode: "inputRejected" } });
+      expect((await second()).error).toEqual(failed.error);
+      expect(fake.v4Commands).toHaveLength(1);
+      expect((await retry.request("session/prompt", params)).result).toMatchObject({
+        _meta: { zcode: { delivery: "queued" } },
+      });
+      expect(fake.v4Commands).toHaveLength(2);
+    } finally {
+      ack.release();
+      server.dispose();
+    }
+  }, 15_000);
+
+  it("remembers the backend that accepted a shared-pipeline send across an alias remap", async () => {
+    const fake = fakeBackend({ v4: (_type, _payload, envelope) => queueAccepted(envelope) });
+    const server = setup(fake.backend);
+    const owner = await attachedClient(server);
+    const params = {
+      sessionId: SESSION,
+      prompt: [{ type: "text", text: "hello" }],
+      idempotencyKey: "remapped",
+    };
+
+    try {
+      const first = await sendPrompt(owner, 100, params);
+      await vi.waitFor(() => expect(fake.calls).toContain("session/send"));
+      const originalAlias = "original-alias";
+      server.registerSession(originalAlias, ZSID);
+      server.registerSession(SESSION, "replacement-backend");
+      server.pendingTurns.set("replacement", { zcodeSid: "replacement-backend", cancelled: false });
+
+      fake.push(plainTurn(fake.ev));
+      expect((await first()).result).toMatchObject({ messageId: "msg_1" });
+      const original = await owner.request("session/prompt", {
+        ...params,
+        sessionId: originalAlias,
+      });
+      expect(original.result).toEqual({
+        messageId: "msg_1",
+        _meta: { zcode: { duplicate: true } },
+      });
+      const replacement = await owner.request("session/prompt", params);
+      expect(replacement.result).toMatchObject({ _meta: { zcode: { delivery: "queued" } } });
+      expect(fake.calls.filter((method) => method === "session/send")).toHaveLength(1);
+      expect(fake.v4Commands).toHaveLength(1);
+    } finally {
+      server.dispose();
+    }
+  }, 15_000);
 });
 
 describe("v2 session/prompt on a running session", () => {
@@ -1117,6 +1581,103 @@ describe("v2 backend-owned turns", () => {
     );
   });
 
+  it("nudges the queue drain on a cancel despite the tracker still reading the turn as running", async () => {
+    // Upstream publishes no phase change for a stop-terminated turn: the
+    // tracker's control.phase stays "running" long after the stop pair killed
+    // the generation, so the settle-time nudge must bypass that guard alone or
+    // the queued item strands forever (observed live 2026-12-11, three probe
+    // runs).
+    let ev!: ReturnType<typeof fakeBackend>["ev"];
+    // The turn starts and never completes on its own; the cancel must end it.
+    const fake = fakeBackend({
+      onSend: () => [
+        ev("turn.started", "T1", { messageId: "msg_1", foregroundExecutionId: "fx_1" }),
+      ],
+      v4: (type) => ({ result: { status: "accepted", type } }),
+    });
+    ev = fake.ev;
+    const server = setup(fake.backend);
+    const client = await attachedClient(server);
+    await server.ensureBackgroundListener(ZSID);
+
+    const response = await client.request("session/prompt", {
+      sessionId: SESSION,
+      prompt: [{ type: "text", text: "first" }],
+    });
+    expect(response.result).toMatchObject({ messageId: "msg_1" });
+    // The queue arms with a follow-up while the turn runs, and the tracker
+    // reports a foreground phase — as at a real cancel, where the phase patch
+    // never arrives.
+    ingestV4Frame({
+      frame: {
+        topic: `conversation/${ZSID}`,
+        payload: {
+          kind: "snapshot",
+          revision: 12,
+          snapshot: {
+            logEpoch: "ep1",
+            control: { phase: "running" },
+            queue: { items: [{ queueItemId: "q1", text: "queued follow-up" }], autoDrain: true },
+          },
+        },
+      },
+    });
+    await client.send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: SESSION } });
+    await vi.waitFor(() =>
+      expect([...server.pendingTurns.values()].some((t) => t.zcodeSid === ZSID)).toBe(false),
+    );
+    await vi.waitFor(() =>
+      expect(fake.v4Commands.some((c) => c.type === "setAutoDrain")).toBe(true),
+    );
+  });
+
+  it("still skips the queue drain for a natural end while the tracker reads a foreground phase", async () => {
+    vi.stubEnv("ZCODE_ACP_AUTO_COMPACT_THRESHOLD", "100000");
+    const fake = fakeBackend({
+      v4: (type) => ({ result: { status: "accepted", type } }),
+    });
+    const server = setup(fake.backend);
+    const client = await attachedClient(server);
+    await server.ensureBackgroundListener(ZSID);
+
+    const promptDone = client.request("session/prompt", {
+      sessionId: SESSION,
+      prompt: [{ type: "text", text: "first" }],
+    });
+    await vi.waitFor(() => expect(fake.calls).toContain("session/send"));
+    fake.push([fake.ev("turn.started", "T1", { messageId: "m_u1", input: "first" })]);
+    await promptDone;
+    // A live turn keeps the foreground phase and a queued item armed: only the
+    // cancel bypass reads past that guard.
+    ingestV4Frame({
+      frame: {
+        topic: `conversation/${ZSID}`,
+        payload: {
+          kind: "snapshot",
+          revision: 12,
+          snapshot: {
+            logEpoch: "ep1",
+            control: { phase: "running" },
+            queue: { items: [{ queueItemId: "q1", text: "queued follow-up" }], autoDrain: true },
+          },
+        },
+      },
+    });
+    fake.push([
+      fake.ev("model.streaming", "T1", {
+        kind: "text_delta",
+        delta: "done",
+        assistantMessageId: "m_a1",
+      }),
+      fake.ev("turn.completed", "T1", { resultType: "success" }),
+    ]);
+    await vi.waitFor(() =>
+      expect([...server.pendingTurns.values()].some((t) => t.zcodeSid === ZSID)).toBe(false),
+    );
+    await new Promise((r) => setTimeout(r, 40));
+    expect(fake.v4Commands.some((c) => c.type === "setAutoDrain")).toBe(false);
+  });
+
   it("adopts a real queued user turn (with messageId) even while autoCompactInFlight is set, but still skips compact's internal turn", async () => {
     const fake = fakeBackend();
     const server = setup(fake.backend);
@@ -1300,9 +1861,257 @@ describe("v2 backend-owned turns", () => {
       ).toBe(true),
     );
   });
+
+  it("a background_task turn that armed forwarding during the completion diff is not rendered twice by the hand-off", async () => {
+    // Same window as above, but the chained turn is a finished subagent's
+    // notification turn: with no held prompt the BackgroundTaskListener arms
+    // its text forwarding at that turn.started and forwards every delta. The
+    // orphan loop the finally hands the turn to must not dispatch them again
+    // — live clients saw each chunk twice (text stuttering mid-sentence).
+    let releaseDiffRead!: () => void;
+    const diffGate = new Promise<void>((resolve) => {
+      releaseDiffRead = resolve;
+    });
+    let diffBlocked = false;
+    const fake = fakeBackend();
+    const origReq = fake.backend.request.bind(fake.backend);
+    fake.backend.request = (async (id, method, params, timeoutMs) => {
+      if (method === "session/messages" && diffBlocked) {
+        diffBlocked = false;
+        await diffGate;
+      }
+      return origReq(id, method, params, timeoutMs);
+    }) as typeof fake.backend.request;
+
+    const server = setup(fake.backend);
+    const client = await attachedClient(server);
+    await server.ensureBackgroundListener(ZSID);
+
+    const promptDone = client.request("session/prompt", {
+      sessionId: SESSION,
+      prompt: [{ type: "text", text: "first" }],
+    });
+    await vi.waitFor(() => expect(fake.calls).toContain("session/send"));
+    diffBlocked = true;
+    fake.push([
+      fake.ev("turn.started", "T1", { messageId: "m_u1", input: "first" }),
+      fake.ev("model.streaming", "T1", {
+        kind: "text_delta",
+        delta: "first reply",
+        assistantMessageId: "m_a1",
+      }),
+      fake.ev("turn.completed", "T1", { resultType: "success" }),
+    ]);
+    await promptDone;
+    await vi.waitFor(() => expect(diffBlocked).toBe(false));
+
+    // The notification turn starts while the loop is still inside its
+    // completion diff, and streams while the hand-off is being decided.
+    const chunksOf = (text: string) =>
+      client
+        .sessionUpdates(SESSION)
+        .filter(
+          (p) =>
+            p.update.sessionUpdate === "agent_message_chunk" &&
+            (p.update.content as { text?: string } | undefined)?.text === text,
+        ).length;
+    fake.push([
+      fake.ev("turn.started", "T2", { inputSource: "background_task" }),
+      fake.ev("model.streaming", "T2", {
+        kind: "text_delta",
+        delta: "bg part 1 ",
+        assistantMessageId: "m_a2",
+      }),
+    ]);
+    releaseDiffRead();
+    // Let the prompt's finally decide the hand-off before the turn goes on.
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    fake.push([
+      fake.ev("model.streaming", "T2", {
+        kind: "text_delta",
+        delta: "part 2",
+        assistantMessageId: "m_a2",
+      }),
+      fake.ev("turn.completed", "T2", { resultType: "success" }),
+    ]);
+    await vi.waitFor(() =>
+      expect([...server.pendingTurns.values()].some((t) => t.zcodeSid === ZSID)).toBe(false),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 100));
+
+    expect(chunksOf("bg part 1 ")).toBe(1);
+    expect(chunksOf("part 2")).toBe(1);
+  });
+
+  /**
+   * The next prompt is queued behind a running one (the v4 command alone
+   * carries it) and ESC ends that turn: the queued turn then begins as a
+   * backend-owned one. A stopped prompt never runs its completion diff, so
+   * its messages stay after the differ's anchor.
+   */
+  async function stoppedPromptThenBackendTurn(second: {
+    streamed: boolean;
+    reply: string;
+  }): Promise<{ chunksOf: (text: string) => number }> {
+    let ev!: ReturnType<typeof fakeBackend>["ev"];
+    const store: ZcodeMessage[] = [];
+    const fake = fakeBackend({
+      onSend: () => [
+        ev("turn.started", "T1", { messageId: "m_u1", input: "first" }),
+        ev("model.streaming", "T1", {
+          kind: "text_delta",
+          delta: "first reply",
+          assistantMessageId: "m_a1",
+        }),
+      ],
+      messages: () => store.slice(),
+      v4: (type, _payload, env) =>
+        type === "sendText"
+          ? {
+              result: {
+                commandId: env.commandId,
+                status: "accepted",
+                result: { type: "inputAccepted", delivery: "queue", inputId: "in_2" },
+              },
+            }
+          : { result: { status: "accepted" } },
+    });
+    ev = fake.ev;
+    const server = setup(fake.backend);
+    const client = await attachedClient(server);
+    await server.ensureBackgroundListener(ZSID);
+    const msg = (id: string, role: string, text: string): ZcodeMessage =>
+      ({ info: { id, role }, parts: [{ type: "text", text }] }) as ZcodeMessage;
+    const chunksOf = (text: string) =>
+      client
+        .sessionUpdates(SESSION)
+        .filter(
+          (p) =>
+            p.update.sessionUpdate === "agent_message_chunk" &&
+            (p.update.content as { text?: string } | undefined)?.text === text,
+        ).length;
+
+    const first = client.request("session/prompt", {
+      sessionId: SESSION,
+      prompt: [{ type: "text", text: "first" }],
+    });
+    await vi.waitFor(() => expect(chunksOf("first reply")).toBe(1));
+    store.push(msg("m_u1", "user", "first"), msg("m_a1", "assistant", "first reply"));
+    const queued = client.request("session/prompt", {
+      sessionId: SESSION,
+      prompt: [{ type: "text", text: "second" }],
+    });
+    await vi.waitFor(() => expect(fake.v4Commands.some((c) => c.type === "sendText")).toBe(true));
+    await client.send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: SESSION } });
+    await vi.waitFor(() =>
+      expect([...server.pendingTurns.values()].some((t) => t.zcodeSid === ZSID)).toBe(false),
+    );
+    await first;
+    store.push(msg("m_u2", "user", "second"), msg("m_a2", "assistant", second.reply));
+    fake.push([
+      fake.ev("turn.completed", "T1", { resultType: "cancelled" }),
+      fake.ev("turn.started", "T2", { messageId: "m_u2", input: "second" }),
+      ...(second.streamed
+        ? [
+            fake.ev("model.streaming", "T2", {
+              kind: "text_delta",
+              delta: second.reply,
+              assistantMessageId: "m_a2",
+            }),
+          ]
+        : []),
+      fake.ev("turn.completed", "T2", { resultType: "success" }),
+    ]);
+    await queued;
+    await vi.waitFor(() =>
+      expect([...server.pendingTurns.values()].some((t) => t.zcodeSid === ZSID)).toBe(false),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    return { chunksOf };
+  }
+
+  it("does not replay a stopped prompt's reply at the end of the backend-owned turn after it", async () => {
+    // The adopted turn's completion diff read the stopped turn's messages
+    // after the anchor and re-sent its reply under its own (observed live
+    // 2026-12-11).
+    const { chunksOf } = await stoppedPromptThenBackendTurn({
+      streamed: true,
+      reply: "second reply",
+    });
+    expect(chunksOf("first reply")).toBe(1);
+    expect(chunksOf("second reply")).toBe(1);
+  });
+
+  it("still replays the backend-owned turn's own reply that never streamed", async () => {
+    // The baseline stops before the adopted turn's own messages.
+    const { chunksOf } = await stoppedPromptThenBackendTurn({
+      streamed: false,
+      reply: "second reply",
+    });
+    expect(chunksOf("first reply")).toBe(1);
+    expect(chunksOf("second reply")).toBe(1);
+  });
 });
 
 describe("v2 session/close", () => {
+  it("rechecks holders after the force-settle window before retiring", async () => {
+    const fake = fakeBackend();
+    const server = setup(fake.backend);
+    const first = await attachedClient(server);
+    await connectV2(server);
+    const firstHandle = server.clients.v2Handles()[0]!;
+    const secondHandle = server.clients.v2Handles()[1]!;
+    const forget = vi.spyOn(server.v2, "forget");
+    server.markSessionActive(SESSION);
+    server.pendingTurns.set("running", { zcodeSid: ZSID, cancelled: false });
+    setForceSettleMsForTests(150);
+
+    const closing = first.request("session/close", { sessionId: SESSION });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    // A resume is held under the id its client quoted — here the backend's —
+    // before the bridge maps that spelling to the conversation.
+    expect(server.sessionAliases(SESSION)).not.toContain(ZSID);
+    const resume = server.clients.beginV2Resume(secondHandle, ZSID, {
+      matchesSession: (sid) => sid === ZSID,
+      parentOf: () => undefined,
+      replay: false,
+    });
+    expect(resume).not.toBeNull();
+
+    const response = await closing;
+    expect(response.result).toEqual({});
+    expect(server.clients.holdersOf([SESSION, ZSID])).toEqual([secondHandle]);
+    expect(fake.sends).not.toContain("session/close");
+    expect(server.sessionSummaries.has(SESSION)).toBe(true);
+    expect(isClosedSessionId(SESSION)).toBe(false);
+    expect(isClosedSessionId(ZSID)).toBe(false);
+    expect(firstHandle.closed.has(SESSION)).toBe(true);
+    expect(forget).not.toHaveBeenCalled();
+    await resume!.finish();
+  });
+
+  it("keeps explicit remote force close unconditional while a holder attaches", async () => {
+    const fake = fakeBackend();
+    const server = setup(fake.backend);
+    await attachedClient(server);
+    await connectV2(server);
+    const secondHandle = server.clients.v2Handles()[1]!;
+    server.markSessionActive(SESSION);
+    server.pendingTurns.set("running", { zcodeSid: ZSID, cancelled: false });
+    setForceSettleMsForTests(150);
+
+    const closing = retireSession(server, SESSION, { force: true });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    secondHandle.attached.add(SESSION);
+
+    const outcome = await closing;
+    expect(outcome).toMatchObject({ aliases: expect.arrayContaining([SESSION]) });
+    expect(fake.sends).toContain("session/close");
+    expect(server.sessionSummaries.has(SESSION)).toBe(false);
+    expect(server.discoveryRetiredAt.has(SESSION)).toBe(true);
+    expect(isClosedSessionId(SESSION)).toBe(true);
+  });
+
   it("stops the work only when no other connection holds the conversation", async () => {
     const fake = fakeBackend();
     const server = setup(fake.backend);
@@ -1693,5 +2502,128 @@ describe("v2 turn status line", () => {
         }),
       }),
     ]);
+  });
+});
+
+/**
+ * The live turn rate (ADR-0037, 2026-12-11 amendment): a running snapshot
+ * carries the turn's estimated rate, the idle one the figure it ended with.
+ * The cadence is shortened through its test seam; the clock itself is real,
+ * so each turn streams for just over the second a reading needs.
+ */
+describe("v2 live turn rate", () => {
+  const metaOf = (update: unknown): Record<string, unknown> =>
+    (update as { _meta?: { zcode?: Record<string, unknown> } })._meta?.zcode ?? {};
+
+  let ev!: ReturnType<typeof fakeBackend>["ev"];
+  let client: TestClient;
+  let fake: ReturnType<typeof fakeBackend>;
+  let server: ZcodeAcpServer;
+
+  const states = () =>
+    client
+      .sessionUpdates(SESSION)
+      .map((p) => p.update)
+      .filter((u) => u.sessionUpdate === "state_update");
+  const running = () => states().filter((u) => u.state === "running");
+
+  /** A prompt whose backend turn streams two frames and then stays open. */
+  async function streamingTurn(turnId: string): Promise<void> {
+    await client.request("session/prompt", {
+      sessionId: SESSION,
+      prompt: [{ type: "text", text: "hello" }],
+    });
+    fake.push([
+      ev("model.streaming", turnId, {
+        kind: "text_delta",
+        delta: "hello",
+        assistantMessageId: `m_${turnId}`,
+      }),
+    ]);
+    fake.push([
+      ev("model.streaming", turnId, {
+        kind: "text_delta",
+        delta: " world",
+        assistantMessageId: `m_${turnId}`,
+      }),
+    ]);
+    // Two frames start the clock; a reading needs TURN_RATE_MIN_CLOCK_MS of it.
+    await vi.waitFor(() => expect(metaOf(running().at(-1)).tps).toBeTypeOf("number"), {
+      timeout: 3_000,
+    });
+  }
+
+  beforeEach(async () => {
+    setTurnRateIntervalMsForTests(50);
+    let n = 0;
+    fake = fakeBackend({
+      onSend: () => [
+        ev("turn.started", `T${++n}`, {
+          messageId: `msg_${n}`,
+          foregroundExecutionId: `fx_${n}`,
+        }),
+      ],
+    });
+    ev = fake.ev;
+    server = setup(fake.backend);
+    client = await attachedClient(server);
+  });
+
+  afterEach(() => {
+    setTurnRateIntervalMsForTests(null);
+  });
+
+  it("publishes the rate while the turn runs and the figure it ended with", async () => {
+    await streamingTurn("T1");
+    const live = metaOf(running().at(-1));
+    // 11 chars at 0.25 tokens — 2.75 — over the second and a bit of clock.
+    expect(live.tps as number).toBeGreaterThan(0);
+    expect(live.tps as number).toBeLessThan(4);
+    // A running snapshot carries the rate alone, not the idle clocks.
+    expect(live).not.toHaveProperty("llmMs");
+
+    fake.push([
+      ev("turn.completed", "T1", {
+        resultType: "success",
+        usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+      }),
+    ]);
+    await vi.waitFor(() =>
+      expect(states().filter((u) => u.state === "idle").length).toBeGreaterThan(0),
+    );
+    const idle = metaOf(
+      states()
+        .filter((u) => u.state === "idle")
+        .at(-1),
+    );
+    // The final figure: the bridge's division of the reported tokens by the clock.
+    expect(idle.llmMs).toBeTypeOf("number");
+    expect(idle.tps).toBe(Math.round(50_000 / (idle.llmMs as number)) / 10);
+  });
+
+  it("opens a turn on no rate, and a cancelled one leaves none for the next", async () => {
+    await streamingTurn("T1");
+    await client.send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: SESSION } });
+    await vi.waitFor(() =>
+      expect([...server.pendingTurns.values()].some((t) => t.zcodeSid === ZSID)).toBe(false),
+    );
+    const cancelled = states()
+      .filter((u) => u.state === "idle")
+      .at(-1);
+    expect(cancelled).toMatchObject({ state: "idle", stopReason: "cancelled" });
+    expect(metaOf(cancelled)).not.toHaveProperty("tps");
+
+    // The next turn opens on no rate at all — not the cancelled one's last
+    // live figure, which would read as this turn's own speed.
+    const before = running().length;
+    await client.request("session/prompt", {
+      sessionId: SESSION,
+      prompt: [{ type: "text", text: "again" }],
+    });
+    await vi.waitFor(() => expect(running().length).toBeGreaterThan(before));
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    for (const snapshot of running().slice(before)) {
+      expect(metaOf(snapshot)).not.toHaveProperty("tps");
+    }
   });
 });

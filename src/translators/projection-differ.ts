@@ -64,18 +64,32 @@ export class ProjectionDiffer {
    * and degraded to [] leaves the anchor untouched.
    */
   historyAnchor: string | null = null;
+  /**
+   * Messages may sit after the anchor that no completion diff baselined. The
+   * turn loop raises it when a turn's messages start arriving and lowers it
+   * when that turn's completion diff baselines them, so every exit that skips
+   * the diff — a user stop, a failure, a stall recovery — leaves it standing.
+   * The next turn must baseline the residue before ITS completion diff reads
+   * the window. The prompt pipeline always baselines the history first; a
+   * backend-owned turn enters at its own `turn.started` and reads the residue
+   * only when this is set (src/v2/orphan.ts).
+   */
+  residue = false;
   /** Whether any TextDelta fired this turn (used by fallback detection). */
   emittedTextThisTurn = false;
   /**
-   * Live-delivered assistant TEXT this turn window: the raw concatenation of
-   * every text delta dispatched to clients, plus the backend message ids
-   * those deltas carried. The turn-completion replay uses this as the
-   * content-level belt under the deliveredMessageIds bridge: when the live
+   * Live-delivered assistant TEXT since the last resetLiveDelivery: the raw
+   * concatenation of every text delta dispatched to clients, plus the backend
+   * message ids those deltas carried. The turn-completion replay uses this as
+   * the content-level belt under the deliveredMessageIds bridge: when the live
    * stream and the journal read disagree on ids (a backend wire drift like
    * 3.18.0's messageId spelling, or a provider streaming without
    * assistantMessageId), id-based dedup alone would re-dispatch the whole
    * reply a second time under chunkMsgId. Text and reasoning accumulate
    * separately — per-kind, same contract as the translator's delivered sets.
+   * The window spans turn boundaries (resetTurn does not touch it): a turn's
+   * own rows are suppressed by seen ids, but a PREVIOUS cancelled turn's
+   * late-persisted row is not, and only this record can identify it.
    */
   liveTextDelivered = "";
   liveReasoningDelivered = "";
@@ -141,12 +155,25 @@ export class ProjectionDiffer {
     this.deferredToolIds.add(callId);
   }
 
-  /** Reset per-turn flags (does NOT reset seenMessageIds). */
+  /** Reset per-turn flags (does NOT reset seenMessageIds, and does NOT clear
+   * the live-delivery window — see resetLiveDelivery). */
   resetTurn(): void {
     this.emittedTextThisTurn = false;
-    // Live-delivery tracking is per turn window: everything committed before
-    // the next turn's baseline markSeen is replay-suppressed by seen ids, so
-    // stale content here could only mis-suppress legitimate replays.
+  }
+
+  /**
+   * Clear the live-delivery window. Only safe once the store has CONFIRMED
+   * coverage of everything the window delivered — the turn-completion diff's
+   * markSeen — because a window's rows can be persisted LATE: a cancelled
+   * turn's row is written by the backend only after the stop settles, so the
+   * next turn's entry (which never marks a store baseline on the orphan path)
+   * can reach its own completion diff while that row is still unseen. The
+   * live record is then the ONLY dedup that stands between the row and a
+   * verbatim re-send of a reply the client watched being interrupted
+   * (observed live 2026-12-11: the queued-after-cancel turn re-sent the
+   * stopped turn's whole reply in one chunk, on its idle snapshot).
+   */
+  resetLiveDelivery(): void {
     this.liveTextDelivered = "";
     this.liveReasoningDelivered = "";
     this.liveTextMessageIds.clear();

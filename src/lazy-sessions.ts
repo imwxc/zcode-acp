@@ -52,7 +52,7 @@ export interface LazySessionRecord {
    * the workspace default. Re-applied after every resume (see
    * reassertModelChoice in handlers/session.ts). `at` arbitrates recovery:
    * several aliases can record choices for the SAME backend session
-   * (editor + TUI attach), so ensureRealSession re-seeds newer-wins.
+   * (editor + phone attach), so ensureRealSession re-seeds newer-wins.
    */
   modelChoice?: { model?: string; thought?: string; at?: number };
   /**
@@ -111,7 +111,7 @@ function readTable(): { kept: Record<string, LazySessionRecord>; pruned: boolean
 /**
  * Overwrite the store file atomically. Failures are logged, never thrown.
  *
- * Several bridge processes (editor + serve/TUI + tests) share this file with
+ * Several bridge processes (editor + serve + tests) share this file with
  * no lock; a torn direct write corrupts the JSON, and the next reader treats
  * corruption as an empty table — permanently wiping every alias. The
  * write-then-rename leaves readers with either the old or the new file.
@@ -221,7 +221,7 @@ export function recordModelChoice(
 /**
  * Freshest model/thought choice recorded for a BACKEND session across every
  * alias. One backend session can hold several acpSids (an editor tab plus a
- * TUI/phone attachment, or an adopted conversation), each recording its own
+ * phone attachment, or an adopted conversation), each recording its own
  * switches — recovering through a STALE alias must not resurrect a choice a
  * fresher alias already replaced. Max-`at` wins; ties keep the first seen.
  */
@@ -237,6 +237,23 @@ export function lookupModelChoiceByZcodeSid(zcodeSid: string): LazySessionRecord
 /** Look up a placeholder alias (undefined = unknown to this bridge and store). */
 export function lookupLazySession(acpSid: string): LazySessionRecord | undefined {
   return loadRecords()[acpSid];
+}
+
+/** Read-only lookup of raw backend IDs for a legacy bridge's advertised aliases. */
+export function resolveMaterializedSessionIds(acpSids: readonly string[]): string[] | null {
+  try {
+    const table = JSON.parse(readFileSync(storePath(), "utf8")) as Record<
+      string,
+      Partial<LazySessionRecord> | null
+    > | null;
+    if (!table || typeof table !== "object" || Array.isArray(table)) return null;
+    return acpSids.flatMap((id) => {
+      const raw = Object.hasOwn(table, id) ? table[id]?.zcodeSid : undefined;
+      return typeof raw === "string" && raw ? [raw] : [];
+    });
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? [] : null;
+  }
 }
 
 /**

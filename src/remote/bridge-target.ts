@@ -10,6 +10,8 @@
  */
 
 import type { ClientRegistry } from "./broadcast.js";
+import type { CheckPurgeLiveness } from "./purge-executor.js";
+import type { QueuedPurgeRequest, QueuedPurgeResponse } from "./purge-queue.js";
 
 export type SessionRunStatus = "running" | "idle";
 
@@ -40,8 +42,6 @@ export interface SessionListQuery {
 export interface ServeTerminateDecision {
   /** Terminate this bridge once the close response has flushed. */
   terminate: boolean;
-  /** Foreground process-group id of the incubated TUI tree; absent = headless. */
-  tuiPgid?: number;
 }
 
 export interface RetireOutcome {
@@ -98,6 +98,30 @@ export interface BridgeDeleteOutcome {
   body: Record<string, unknown> | string;
 }
 
+/** One candidate row the maintenance sweep asks about. */
+export interface OrphanInspectionTarget {
+  sessionId: string;
+  workspacePath: string;
+}
+
+/**
+ * Read-only verdict about whether a session still exists in the backend
+ * store. `dead` means the backend itself says the session data is gone (the
+ * v4 deletion face answers `not-found`, or a deletion already completed) —
+ * the task-index row is a leftover nobody can act on. `alive` means the row
+ * may have a conversation behind it, so it is preserved.
+ */
+export interface OrphanInspectionVerdict {
+  sessionId: string;
+  verdict: "dead" | "alive";
+  /** Upstream's own reason ('not-found', 'completed', 'running', a failure…). */
+  reason?: string;
+}
+
+export interface BridgeOrphanInspectionOutcome {
+  results: OrphanInspectionVerdict[];
+}
+
 /**
  * Consumed by `src/remote/endpoint.ts` and the sibling HTTP handlers. The
  * core members plus the five required hooks back the routes every bridge
@@ -128,7 +152,23 @@ export interface RemoteBridgeTarget {
   /** Rename a session; only when the engine advertises it. */
   renameSession?(sessionId: string, title: string): Promise<BridgeRenameOutcome>;
   /** Delete a session; only when the engine advertises it. */
-  deleteSession?(sessionId: string, opts: { purge: boolean }): Promise<BridgeDeleteOutcome>;
+  deleteSession?(
+    sessionId: string,
+    opts: { purge: boolean },
+    checkLive?: CheckPurgeLiveness,
+  ): Promise<BridgeDeleteOutcome>;
+  purgeQueuedSession?(
+    request: QueuedPurgeRequest,
+    checkLive?: CheckPurgeLiveness,
+  ): Promise<QueuedPurgeResponse>;
+  queuedPurgeGeneration?(): number;
+  collectPurgeLiveSessionIds?(): string[];
+  /**
+   * Read-only liveness check for maintenance: does the backend still hold
+   * this session's data? Only when the engine's backend speaks the v4
+   * deletion face.
+   */
+  inspectSessions?(items: OrphanInspectionTarget[]): Promise<BridgeOrphanInspectionOutcome>;
   /** Export a normalized transcript for Session Handoff (Phase 3.5). */
   exportTranscript?(sessionId: string): Promise<HandoffTranscript | null>;
 }

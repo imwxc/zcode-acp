@@ -19,6 +19,7 @@ import process from "node:process";
 
 import type { ZcodeAcpServer } from "../server.js";
 import { log, warn } from "../utils.js";
+import type { RevisionSource } from "./commands.js";
 import { sendV4Command } from "./commands.js";
 
 /** Per-session v4 conversation state, merged from the snapshot and the patches. */
@@ -117,10 +118,7 @@ export function onSessionsIndexFrames(
 }
 
 /** Observe every logical frame of a session's topic; returns the unsubscribe. */
-export function onV4Frames(
-  zcodeSid: string,
-  consumer: (frame: unknown) => void,
-): () => void {
+export function onV4Frames(zcodeSid: string, consumer: (frame: unknown) => void): () => void {
   let set = frameConsumers.get(zcodeSid);
   if (!set) {
     set = new Set();
@@ -154,11 +152,12 @@ function ingestLogicalFrame(frame: unknown): void {
     const state: ConversationState = {
       sessionId,
       logEpoch: String(snapshot.logEpoch ?? ""),
-      revision: typeof payload.revision === "number"
-        ? payload.revision
-        : typeof snapshot.revision === "number"
-          ? snapshot.revision
-          : 0,
+      revision:
+        typeof payload.revision === "number"
+          ? payload.revision
+          : typeof snapshot.revision === "number"
+            ? snapshot.revision
+            : 0,
       control: null,
       inputRouting: null,
       queue: null,
@@ -188,7 +187,9 @@ function ingestLogicalFrame(frame: unknown): void {
     try {
       consumer(frame);
     } catch (e) {
-      warn(`v4 frame consumer failed for ${sessionId}: ${e instanceof Error ? e.message : String(e)}`);
+      warn(
+        `v4 frame consumer failed for ${sessionId}: ${e instanceof Error ? e.message : String(e)}`,
+      );
     }
   }
 }
@@ -305,6 +306,7 @@ export async function releaseV4Conversation(
   const sub = subscriptions.get(zcodeSid);
   states.delete(zcodeSid);
   nudgeAt.delete(zcodeSid);
+  runReleaseHooks(zcodeSid);
   if (!sub || !sub.subscriptionId) return;
   subscriptions.delete(zcodeSid);
   const backend = server.backend;
@@ -312,7 +314,11 @@ export async function releaseV4Conversation(
   await backend.request(
     server.nextId(),
     "v4/conversation/unsubscribe",
-    { topic: `conversation/${zcodeSid}`, subscriptionId: sub.subscriptionId, connectionId: CONNECTION_ID },
+    {
+      topic: `conversation/${zcodeSid}`,
+      subscriptionId: sub.subscriptionId,
+      connectionId: CONNECTION_ID,
+    },
     10_000,
   );
 }
@@ -340,6 +346,29 @@ export function isV4ForegroundActive(zcodeSid: string): boolean {
 }
 
 /**
+ * Hooks run when a session's v4 state is released or cleared — per-session
+ * observers that must not outlive the session's v4 face (the `_zcode/*`
+ * frame consumers and their noted state register here at import time, so
+ * this module stays free of an import back-edge into them).
+ */
+const releaseHooks = new Set<(zcodeSid?: string) => void>();
+
+/** Register a hook that runs whenever a session's v4 state is dropped. */
+export function onV4StateReleased(hook: (zcodeSid?: string) => void): void {
+  releaseHooks.add(hook);
+}
+
+function runReleaseHooks(zcodeSid?: string): void {
+  for (const hook of releaseHooks) {
+    try {
+      hook(zcodeSid);
+    } catch (e) {
+      warn(`v4 state release hook failed: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+}
+
+/**
  * Drop cached v4 conversation state when a backend respawns (omit `zcodeSid`)
  * or a session runtime is unloaded/closed (pass `zcodeSid`). Prevents stale
  * `control.phase: "running"` from surviving a respawn or HTTP close.
@@ -351,12 +380,14 @@ export function clearV4ConversationState(zcodeSid?: string): void {
     subscribing.clear();
     fragments.clear();
     nudgeAt.clear();
+    runReleaseHooks();
     return;
   }
   states.delete(zcodeSid);
   subscriptions.delete(zcodeSid);
   subscribing.delete(zcodeSid);
   nudgeAt.delete(zcodeSid);
+  runReleaseHooks(zcodeSid);
 }
 
 /** Test seam: drop all tracker state. */
@@ -370,33 +401,57 @@ export function resetV4TrackerForTests(): void {
  * item 8). No-op unless the queue holds items with auto-drain on and no
  * foreground work is running — a running turn re-evaluates on its own when it
  * was started by a v4 command. Debounced per session.
+ *
+ * `ignoreForeground` bypasses the tracker-phase guard alone: a turn this
+ * bridge just cancelled reads as running in the tracker long after the stop
+ * pair killed the generation — upstream publishes no phase change for a
+ * stop-terminated turn (observed live 2026-12-11, three probe runs), so
+ * waiting for the drop strands the queued item forever. Upstream itself never
+ * promotes a queue behind its own live generation, so arming the drain during
+ * the stop's wind-down is safe.
  */
-export async function nudgeV4QueueDrain(server: ZcodeAcpServer, zcodeSid: string): Promise<void> {
-  const state = states.get(zcodeSid);
-  if (!state?.queue || !state.queue.autoDrain || state.queue.items.length === 0) return;
-  if (
-    [...server.pendingTurns.values()].some(
-      (t) => t.zcodeSid === zcodeSid && !(t.face === "v2" && t.holding),
-    ) ||
-    server.foreignActiveTurns.has(zcodeSid) ||
-    server.autoCompactInFlight?.has(zcodeSid) ||
-    isV4ForegroundActive(zcodeSid)
-  ) {
-    return;
-  }
+export async function nudgeV4QueueDrain(
+  server: ZcodeAcpServer,
+  zcodeSid: string,
+  opts: { ignoreForeground?: boolean } = {},
+): Promise<void> {
+  const eligibleRevision: RevisionSource = () => {
+    const state = states.get(zcodeSid);
+    if (
+      state?.queue?.autoDrain !== true ||
+      !hasQueuedInput(zcodeSid) ||
+      !Number.isFinite(state.revision) ||
+      typeof state.logEpoch !== "string" ||
+      !state.logEpoch.trim()
+    ) {
+      return undefined;
+    }
+    if (
+      [...server.pendingTurns.values()].some(
+        (t) => t.zcodeSid === zcodeSid && !(t.face === "v2" && t.holding),
+      ) ||
+      server.foreignActiveTurns.has(zcodeSid) ||
+      server.autoCompactInFlight?.has(zcodeSid) ||
+      (!opts.ignoreForeground && isV4ForegroundActive(zcodeSid))
+    ) {
+      return undefined;
+    }
+    return { revision: state.revision, logEpoch: state.logEpoch };
+  };
+  if (!eligibleRevision()) return;
   const now = Date.now();
   const last = nudgeAt.get(zcodeSid) ?? 0;
   if (now - last < NUDGE_DEBOUNCE_MS) return;
   nudgeAt.set(zcodeSid, now);
   try {
-    await sendV4Command(
+    const ack = await sendV4Command(
       server,
       zcodeSid,
       "setAutoDrain",
       { autoDrain: true },
-      { revision: revisionSource(zcodeSid) },
+      { revision: eligibleRevision, skipIfNoRevision: true },
     );
-    log(`  [v4] drain nudge sent for ${zcodeSid.slice(-8)} (${state.queue.items.length} queued)`);
+    if (ack) log(`  [v4] drain nudge sent for ${zcodeSid.slice(-8)}`);
   } catch (e) {
     warn(`  [v4] drain nudge failed: ${e instanceof Error ? e.message : String(e)}`);
   }

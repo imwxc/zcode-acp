@@ -17,6 +17,7 @@ import type { ZcodeMessage, ZcodeMessagesResult } from "../backend/types.js";
 // Aliased: this module's own helpers take a `messages: ZcodeMessage[]`
 // parameter that would shadow the plain import name.
 import { messages as i18nMessages } from "../i18n.js";
+import { handleOf } from "../remote/client-handle.js";
 import type { ZcodeAcpServer } from "../server.js";
 import { renderToolOutput, TOOL_STATUS_MAP, validToolName } from "../translators/tool-helpers.js";
 import { log, warn } from "../utils.js";
@@ -339,6 +340,15 @@ export const REPLY_READ_LIMIT = 60;
  */
 export const GOAL_TAIL_READ_LIMIT = 200;
 
+// Legacy readers still receive an empty array for an exhausted RPC failure.
+// Keep its provenance through the shared resume flight so a required V2
+// replay does not announce a successful empty batch on a failed read.
+const failedHistoryReads = new WeakSet<ZcodeMessage[]>();
+
+export function historyReadFailed(messages: ZcodeMessage[]): boolean {
+  return failedHistoryReads.has(messages);
+}
+
 /**
  * Fetch session/messages from zcode (the bridge's only history source).
  *
@@ -381,7 +391,11 @@ export async function fetchMessages(
     // failure, and conflating them with an empty store blanked the replay.
     result = await read();
   }
-  if (result === null) return [];
+  if (result === null) {
+    const unavailable: ZcodeMessage[] = [];
+    failedHistoryReads.add(unavailable);
+    return unavailable;
+  }
   return dedupeMessages(normalizeWireMessages(result.messages ?? []));
 }
 
@@ -521,16 +535,8 @@ function collapseUserText(
   return null;
 }
 
-/**
- * Replay condensation options. `toolTurnWindow` keeps tool records (real
- * tool_call parts AND the harness's rewritten tool-transcript pseudo-user
- * text) only for the most recent N turns of the batch — older turns replay
- * conversation text only. Built for the TUI resume tail: a multi-turn
- * session holds hundreds of tool rows, and even folded they scroll the chat
- * out of the terminal window. Editors pass nothing and keep full fidelity.
- */
+/** Replay options. */
 export interface ReplayOptions {
-  toolTurnWindow?: number;
   /**
    * Mark every update in this batch `_meta.zcode.earlierPage: true`. Set ONLY
    * by load_earlier: a remote client collecting in-flight session/updates
@@ -554,20 +560,6 @@ export async function replayMessages(
   messages: ZcodeMessage[],
   opts: ReplayOptions = {},
 ): Promise<number> {
-  // 0-based turn index per message position (a turn = leading non-user
-  // messages + everything up to the next user message).
-  const starts = turnStarts(messages);
-  const turnOf = (i: number): number => {
-    let t = 0;
-    for (const s of starts) {
-      if (s <= i) t++;
-      else break;
-    }
-    return t - 1;
-  };
-  const lastTurn = starts.length - 1;
-  const toolsKept = (i: number): boolean =>
-    opts.toolTurnWindow === undefined || lastTurn - turnOf(i) < opts.toolTurnWindow;
   // load_earlier pages are marked so clients can route them apart from
   // live-turn updates (see ReplayOptions.earlierPage).
   const markEarlierPage = (update: acp.SessionUpdate): acp.SessionUpdate => {
@@ -624,7 +616,6 @@ export async function replayMessages(
         const collapse =
           role === "user" ? collapseUserText(text, info.semantics, info.summary) : null;
         if (collapse) {
-          if (collapse.kind === "tool-transcript" && !toolsKept(mi)) continue;
           await cx.notify("session/update", {
             sessionId: acpSid,
             update: decorate({
@@ -667,7 +658,6 @@ export async function replayMessages(
           });
         }
       } else if (ptype === "tool") {
-        if (!toolsKept(mi)) continue;
         const tp = p as {
           callID?: string;
           callId?: string;
@@ -763,11 +753,18 @@ export async function loadEarlier(
   }
   if (!params.before) return throwError(-32602, "before (cursor) required");
 
-  const messages = await fetchMessages(server, zcodeSid);
-  const slice = sliceBefore(messages, params.before, params.limit ?? DEFAULT_EARLIER_LIMIT);
-  await withReplayBatch(acpSid, () =>
-    replayMessages(cx, acpSid, slice.batch, { earlierPage: true }),
-  );
-  log(`session/load_earlier: ${slice.meta.replayedMessages} messages before cursor`);
-  return { replayMeta: slice.meta };
+  const handle = handleOf(cx);
+  const finish = handle ? server.clients.beginV2ReplayPage(handle, acpSid) : undefined;
+  if (finish === null) return throwError(-32000, "session replay already pending");
+  try {
+    const messages = await fetchMessages(server, zcodeSid);
+    const slice = sliceBefore(messages, params.before, params.limit ?? DEFAULT_EARLIER_LIMIT);
+    await withReplayBatch(acpSid, () =>
+      replayMessages(cx, acpSid, slice.batch, { earlierPage: true }),
+    );
+    log(`session/load_earlier: ${slice.meta.replayedMessages} messages before cursor`);
+    return { replayMeta: slice.meta };
+  } finally {
+    finish?.();
+  }
 }

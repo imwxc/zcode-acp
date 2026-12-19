@@ -13,7 +13,7 @@ methods and streams events back as ACP `session/update` notifications.
 | ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `~/Develop/tools/zcode-acp-server` | This bridge — the coordinator                                                                                                                                                                                                                            |
 | `~/Develop/tools/zcode-acp-app`    | The mobile app (npm package `zcode-acp-remote`). Its cross-repo requirement specs + ADRs live in that repo's `.zcode/docs/` (e.g. `workflow-parity-backend-requirements.md`, `push-backend-requirements.md`) — read specs from there, not from this repo |
-| `~/Develop/tools/zcode-acp-martty` | Source of the Rust `martty` TUI (this bridge's CLI frontend dependency)                                                                                                                                                                                  |
+| `~/Develop/tools/zcode-acp-martty` | Retired Martty TUI source (no longer a dependency; the desktop app replaced it)                                                                                                                                                                          |
 | `~/Develop/NoBackup/ZCode`         | Open-source ZCode upstream (see the next section)                                                                                                                                                                                                        |
 
 ## ZCode upstream source (open-sourced 2026-09)
@@ -22,11 +22,10 @@ ZCode went open source (Apache-2.0): a local checkout lives at
 `~/Develop/NoBackup/ZCode` (remote `github.com/zai-org/ZCode`; checkout synced
 to source root **v4.2.0** — commit `82a618d4`, one sync commit on 2026-12-07,
 audited 2026-12-08 — see docs/BACKLOG.md). The bridge runs
-desktop **4.2.0** (build `4.2.0.11320`, on this machine since 2026-12-07 and
-bundle-audited 2026-12-09; the CLI self-reports 0.18.3; `zcode.cjs` sha256
-`cef22d5b…`, matching the catalog-probe pin in
-`src/config/deferred-probe-capability.ts`; the 4.1.2 pin `4d21a0e0…`, the
-4.0.0 pin `0de95ddd…` and the 3.18.2 pin `08726b5e…` stay for rollbacks). The 3.18.x audit found the protocol surface purely additive EXCEPT
+desktop **4.2.1** (build `4.2.1.11467`, installed 2026-12-14 and
+bundle-audited 2026-12-16; the CLI self-reports 0.18.4; `zcode.cjs` sha256
+`9241ffb1…`, matching the catalog-probe pin in
+`src/config/deferred-probe-capability.ts`; the 4.2.0 pin and earlier stay for rollbacks). The 3.18.x audit found the protocol surface purely additive EXCEPT
 that ADR-0031's "no physical delete path" premise is gone: upstream added a
 v4-only permanent-deletion face
 (`storage/sessionData/*`, `bootstrap/src/zcode-protocol/session-data/
@@ -47,7 +46,9 @@ two 4.0 Gotchas below), and the v4.2.0 source sync (2026-12-08 — the V3
 schema byte-identical, everything else additive; four bridge items aligned —
 see the 4.2 Gotchas below), and the 4.2.0 bundle audit (2026-12-09 — no
 protocol drift; the missing pin and the Bun-host interpreter gate of the
-catalog probe, see the Gotcha after the #491 one); the bundle
+catalog probe, see the Gotcha after the #491 one), and the 4.2.1 bundle
+audit (2026-12-16 — bundle-only, no source tag yet; no protocol drift,
+pin added); the bundle
 recipe in docs/BACKLOG.md "Verification method" remains the way to re-prove a
 note against the binary. The agent runtime is under `apps/zcode-cli/packages/core/`;
 `packages/zcode-server-cli` is only a thin CLI shell. **Read the source BEFORE
@@ -91,7 +92,12 @@ with `git reset --hard origin/main`, not a local divergence.
 | Format (changed files only) | `pnpm prettier --write <path>`        |
 | Smoke test                  | `pnpm smoke`                          |
 
-**Package manager**: pnpm. **Node**: >=22. **Module system**: ESM (`"type": "module"`).
+**Package manager**: pnpm. **Node**: >=24. **Module system**: ESM (`"type": "module"`).
+
+**Release**: the release process is written in ONE place —
+`.zcode/docs/releasing-runbook.md` (gitignored, internal). Before any release
+work, read it and follow its steps in order; never skip, reorder or improvise
+a step, and never restate the steps here.
 
 ## Architecture
 
@@ -104,6 +110,8 @@ src/
 │   ├── jsonrpc-child.ts  Shared stdio JSON-RPC transport (read-loop mux, watchdog, dialect hooks)
 │   ├── client.ts         ZcodeBackend — zcode dialect (bare frames, arrival responders)
 │   ├── credentials.ts    Reads ~/.zcode/v2/config.json for GLM API key
+│   ├── keyring.ts        The OS-keyring entry opener (the one home of the platform rule)
+│   ├── keyring-read.ts   Shebang helper a compiled executable runs to read that entry
 │   ├── listener.ts       EventStreamListener — subscribes to session/events
 │   └── types.ts          ZCode protocol types
 ├── handlers/             ACP method handlers
@@ -197,12 +205,13 @@ src/
 │   ├── engine-router.ts   Universal Entry (ADR-0041): `/engine:<short>`, frame routing to hosted relays
 │   ├── hosted-relay.ts    A relay child process of the Universal Entry and its handshake
 │   └── engine-aliases.ts  Durable outer id → (engine, upstream id) store + composite ids
+├── runtime.ts            How this package's own processes start: compiled executable → `bun --smol` → node
+├── compiled.ts           The in-place build and its cache (<zcode home>/v2/acp-compiled/)
+├── standalone.ts         What a compiled executable knows about itself (the one build-time constant)
 ├── cli.ts                Unified CLI entry (`zcode-acp`): subcommand dispatch
-│                         (bare invocation → Martty TUI) (ADR-0007, ADR-0020)
-├── tui.ts                Martty launcher: spawn `martty --agent node
-│                         --agent-arg <dist/index.js>` (npm dep `martty`,
-│                         bundled per-platform Rust TUI); `tui --check`
-│                         wraps `martty --check-runtime` for CI smoke
+│                         (bare invocation → desktop app launcher) (ADR-0007, ADR-0020)
+├── desktop-app.ts        Launches the ZCode ACP desktop workbench (probes
+│                         platform install paths, `ZCODE_ACP_APP_PATH` override)
 └── bin/
     ├── hub.ts            Hub daemon entry (`zcode-acp hub`; spawned by absolute path)
     └── quota.ts          Quota cards entry (`zcode-acp quota`)
@@ -279,7 +288,32 @@ ZCode protocol types into ACP notifications directly — always translate.
     bare command with `proto.invalidPayload`). After a turn NOT started by
     a v4 command ends with a non-empty auto-drain queue, the bridge must
     nudge (`setAutoDrain`, CAS, idle-only, debounced) or the queued item
-    sticks forever. While a turn runs the revision moves constantly →
+    sticks forever. **A cancel's nudge must BYPASS the tracker-phase guard
+    (2026-12-11)**: the turn-end nudge fires while the stop pair has already
+    killed the generation, but `isV4ForegroundActive` still reads running —
+    and upstream NEVER publishes a phase change for a stop-terminated turn,
+    so waiting for the patch strands the queued item forever (observed live
+    across five probe runs: the phase stays "running" even after the stopped
+    turn's last byte). The settle-time nudge therefore passes
+    `ignoreForeground` for a cancelled turn (the v2 turn path and the orphan
+    chain alike), which bypasses the tracker-phase guard ALONE — every other
+    guard (pending turns, foreign turns, compaction, debounce) still applies.
+    Upstream itself never promotes a queue behind its own live generation,
+    so arming the drain during the stop's wind-down is safe. **Re-opening the
+    drain re-opened a replay hole (2026-12-11, fixed the same day)**: a
+    cancelled turn's store row is persisted only AFTER its loop settled (no
+    completion diff runs on a cancel, so the row is never marked seen), and
+    the next turn's entry (`resetTurn`) used to clear the live-delivery
+    record that was the only dedup able to identify it — the queued turn's
+    completion diff then re-sent the interrupted reply whole (observed live:
+    the stopped turn's 445 chars arrived as one chunk on the queued turn's
+    idle snapshot). `resetTurn` now KEEPS the live-delivery window; only the
+    completion diff's `markSeen` clears it (`resetLiveDelivery`), and every
+    `fetchLastReply` fallback re-checks it (`isReplyAlreadyLiveDelivered`) —
+    a stalled or text-less turn must not surface the cancelled predecessor's
+    reply either. Rewind clears the record explicitly (it re-delivers the old
+    branch on purpose). While a turn
+    runs the revision moves constantly →
     `status: "stale"` is routine; retry with a refreshed watermark
     (bounded, `sendV4Command`). A queue-command RESPONSE carries whatever
     the tracker holds when the ACK returns: usually the pre-command view,
@@ -473,9 +507,9 @@ headers}`, neither with `_meta` — and nothing else. Forwarded verbatim
     line as a `notice` (`info` on success, `warning` on an early stop; live
     only — it enters neither the reply nor the history) to V2 connections
     and V1 advertisers, and the `turninfo_` `agent_message_chunk` to everyone
-    else. martty, Paseo and zcode-acp-app advertise neither (checked
-    2026-11-30), so their screens are unchanged, and the on/off gate
-    (`showCompletionStatus() ?? hasMarttyClient()`) is untouched by the form.
+    else. Paseo and zcode-acp-app advertise neither (checked 2026-11-30), so
+    their screens are unchanged, and the on/off gate
+    (`showCompletionStatus() ?? false`) is untouched by the form.
   - **The compaction lifecycle is ONE module for both faces**
     (`handlers/compaction.ts`). Every entry path (/compact, the ACP method,
     auto-compact, the goal loop) shares the same in-flight RPC and
@@ -770,13 +804,317 @@ required for`); any other error aborts. Display side, `buildConfigOptions`
   alone — the interpreter `resolveZcodeCommand({ catalogProbe: true })` picks,
   which is exactly what the only caller passes (memoized per process);
   nothing else runs, and the entry bytes stay pinned and are re-hashed inside
-  the child. A Node host still accepts its own interpreter alone. To see why a
+  the child. A Node host still accepts its own interpreter alone. The rule is
+  JUDGED, never thrown (review 2026-12-12): inside an executable this
+  process's own interpreter is the executable, whose file a later build
+  sweeps while the bridge keeps running — the earlier bare
+  `realpathSync(process.execPath)` threw there, read as "not verified", and
+  cost that bridge the catalog probe for the rest of its life. To see why a
   probe is refused: `catalogProbeDiagnostic()` names the bundle state, and a
   false `deferredProbeCapabilityVerified(resolveZcodeCommand({ catalogProbe:
 true }))` with a matching pin means the interpreter gate. **Every desktop
   update needs its pin the same day** — add the row from the installed bundle
   after the audit ("On every backend version bump" above), or the first
   `session/new` of every cold bridge quietly falls back to the local files.
+- **The backend's Node floor is 22.16, and a launch that cannot meet it is
+  REFUSED with the fix in the message** (#509, 2026-12-10): the CLI's
+  migration runner reads `db.isTransaction` unconditionally
+  (`packages/shared/src/sqlite-migrations/runner.ts:51`), so Node 22.14 and
+  22.15 — which open `node:sqlite` fine — passed an "opens sqlite" probe and
+  then died during boot on "SQLite migration initialization failed" /
+  "Migration transaction ownership mismatch", naming neither cause nor fix.
+  `nodeSupportsBackendRuntime` (resolve.ts) probes for the boolean property
+  too (the child names its verdict on stderr: `no-is-transaction`,
+  `no-sqlite`, `no-sea`), which raises the floor for EVERY backend version,
+  an older CLI that boots on Node 22.14 included. The bridge's own
+  executable is a candidate on every platform now (after the PATH `node` on
+  POSIX), so a bridge running on a capable Node is not stranded by an older
+  one on PATH — the shebang fallback would have launched the CLI on exactly
+  the Node the probe just refused. Inside a compiled executable, where
+  `process.execPath` is the executable, the interpreter its first launch ran
+  on stands in that place (`standaloneInfo().launcher`; review 2026-12-12):
+  the Node the editor started the package with, which a GUI launch's PATH may
+  not name once Bun is gone after the build — the probe refuses a Bun found
+  there. And `ensureBackend` asks
+  `backendRuntimeProblem(argv[0], env)` before it spawns: a JS entry the
+  resolver hands back bare has no capable Node in front (POSIX: it runs on
+  the `node` its shebang finds on the LAUNCH env's PATH, judged here because
+  that env's PATH is the bridge's own, not the login-shell union —
+  `mergeEnvWithCreds` re-spreads `process.env`; Windows: it cannot start at
+  all), so the request fails with "ZCode's CLI needs Node 22.16 or later
+  …", one line per refused Node, and the upgrade hint — warned once per
+  situation. An npm-style bin link counts as a JS entry too
+  (`launchesThroughNode`, follow-up of 2026-12-10): it used to be launched on
+  its own shebang — on whatever `node` the launch PATH held, past the probe
+  and `ZCODE_NODE` alike — and now goes through the same candidates as a
+  named `.cjs` (the link, not its target, stays the entry; Node resolves it
+  for module loading exactly as the shebang did). The link is followed for an
+  ABSOLUTE path alone: a bare or relative name resolves against the bridge's
+  working directory here but against PATH at spawn, so a workspace could
+  supply a link of its own. Not judged: a native launcher (or a link to one),
+  and an explicit Node first on the argv. `builtinProviderEnv` and the bundle
+  gates keep the raw test — a PATH install boots on the CLI's own table
+  lookup, as before.
+- **The bridge compiles itself IN PLACE, and the compiled executable is the
+  same bridge with no disk behind its modules** (2026-12-11; Bun >= 1.4
+  only): **the build belongs to the update flow.** `hub-upgrade-notify`
+  (src/remote/hub-upgrade-notify.ts — `pnpm build`'s last step, and the npm
+  `postinstall`'s payload through scripts/postinstall.mjs) builds the dist
+  just written in a bounded child FIRST, hub configured or not, and only then
+  pokes `POST /api/upgrade`; so the first launch after an upgrade — the hub's
+  own restart, a serve bridge, an editor's agent, all long-lived — is already
+  handed to the executable (`handOver`, src/runtime.ts), ~85 ms sooner at the
+  ACP handshake than the node→bun handover. Until the owner's correction that
+  day the build was the first launch's alone: every long-lived surface IS the
+  first launch after an upgrade, so none of them ever reached the executable
+  ("它优点一点没展示出来"), and the notify skipped it entirely without a hub
+  token. A dist first hop that STILL finds no executable (scripts skipped,
+  that build failed) starts a detached `dist/cli.js __compile` (`bun build
+--compile dist/cli.js`, ~3 s on macOS, ~95 MB into `<zcode home>/v2/acp-compiled/
+<key>/`) and runs today's path — the fallback, never the plan.
+  `ZCODE_ACP_COMPILE=0` never builds or uses it, `=1` builds synchronously
+  and hands over, `ZCODE_ACP_RUNTIME=node` implies off. An optimization path
+  ONLY — the interpreted launch is the fallback at every refusal and
+  failure. Rules:
+  - **Of the installers, only npm runs that install script unasked**
+    (measured 2026-12-12 against real global installs of the packed tarball):
+    `npm install -g` runs it (npm 11.21 prints an `install-scripts` warning
+    naming `--allow-scripts`); `bun install -g` holds it back (`Blocked 1
+postinstall`) until `bun pm -g trust zcode-acp-server`; `pnpm add -g`
+    lists it as awaiting approval until `pnpm approve -g --all`. Each remedy
+    runs the pending script at once — under Bun in the package's final
+    directory, under pnpm in a STAGING directory (`node_modules/.pnpm-<hash>`)
+    that it renames away afterwards, so that build is keyed on a root no
+    launch ever has: never found, swept by the next successful build once it
+    is 10 min old, ~95 MB wasted — left as is. Without the remedy those users
+    have the fallback alone, and it holds (verified on a `bun install -g`
+    copy): the first real launch's Node hop starts the background build
+    (`--version` returns before `handOver` and starts nothing), and every
+    launch after it takes the executable.
+  - **No LAUNCH waits for a build and nothing may depend on it — only the
+    update flow does.** The synchronous builds: the update flow's
+    (`hub-upgrade-notify` → the dist's `__compile` in a BOUNDED child,
+    `compileInChild`, 60 s — it sits inside `npm install` and `pnpm build`,
+    which must not wait on a build for minutes; a failed or refused build
+    only means the next launch runs the dist and builds in the background),
+    `ZCODE_ACP_COMPILE=1`, and a stale executable's hand-back (30 s). The
+    npm wrapper must NOT exit at the import: scripts/postinstall.mjs used to
+    call `process.exit(0)` right after `await import(...)`, and since the
+    module has no top-level await that import resolves while its work is
+    still pending — the build had run, the poke was killed every time
+    (pinned by tests/postinstall.test.ts; a stand-in WITH a top-level await
+    passes against the old wrapper too and proves nothing). The poke needs
+    only a token and a port, and the ENVIRONMENT supplies both when the config
+    file names none: a shell spawned by a serve bridge (an agent session's
+    tools) inherits the REAL `ZCODE_ACP_REMOTE_TOKEN` / `ZCODE_ACP_HUB_PORT`,
+    so a verification that isolates `ZCODE_HOME` / `XDG_CONFIG_HOME` alone
+    reaches the live hub — three restarts on 2026-12-11 before that was
+    found. Unset both for anything that runs the notify. An `__compile`
+    that finds its dist's executable installed builds nothing (a rebuild
+    that changed nothing, a hand-back after the background build). ONE
+    background build per dist per minute: a
+    launch records it in `<key>.started.json` by exclusive create before it
+    spawns (`noteBackgroundBuild`) — editors open several bridges at once, and
+    each first hop would otherwise start the same ~1 s / ~700 MB build. A
+    failed build writes `<key>.failed.json` (honored 24 h with the same Bun
+    version); an executable that cannot be SPAWNED because the FILE is
+    unusable (ENOENT / EACCES / EPERM / ENOEXEC) is dropped by
+    `forgetCompiled` under the same mark — no rebuild loop — while a refusal
+    of the moment (EAGAIN, ENOMEM) drops nothing: a day of interpreted
+    launches must not follow one hiccup. A file damaged in a way the OS
+    names otherwise (an errno outside that list, a trial killed outright) is
+    dropped by nothing either: every launch falls back interpreted with its
+    warning until the next build builds over it.
+    `ZCODE_ACP_COMPILE=0` is obeyed wherever a build would start, an explicit
+    `__compile` included.
+  - **Identity comes from ONE build-time constant** (`--define
+__ZCODE_ACP_STANDALONE__`, read only in src/standalone.ts:
+    `{sourceRoot, fingerprint, version, launcher}`). Inside the executable
+    `import.meta.url` / `process.argv[1]` are virtual (`/$bunfs/...`), so a
+    package file that must be READ from disk goes through
+    `packageFile("dist/…", ordinary)` and `createRequire` anchors on
+    `packageRequireAnchor()` — a path derived from a module URL finds
+    nothing. `readCodeFingerprint()` without a dist answers the BAKED
+    fingerprint there, never the dist's: a rebuild must not relabel a
+    running process. **The fingerprint is the identity of everything an
+    executable bakes — the dist AND the package facts beside it**
+    (caught in review 2026-12-12): `write-code-fingerprint.mjs` hashes
+    `package.json`'s `version` and its `dependencies` /
+    `optionalDependencies` / `peerDependencies` declarations in with the
+    `.js` files. A release that changes only those rewrites no `.js` file,
+    and with the dist alone hashed the executable of the release before was
+    reused — still reporting the old version, so `/api/upgrade` restarted
+    the hub onto the same executable at every call. A forced reinstall of
+    the SAME version that re-resolves a floating dependency is still not
+    seen (left as is).
+  - **A compiled executable must NOT read the OS keyring itself**: macOS
+    keychain ACLs are per code signature and Bun executables are ad-hoc
+    signed, so every rebuild is a new application with a new "allow access"
+    prompt — and a bridge nobody watches would sit on it. `credential-store.ts`
+    spawns `dist/backend/keyring-read.js` under a real interpreter
+    (`plainRuntime()`: a Bun >= 1.4, else the baked launcher while it is
+    still installed, else a Node on the PATH — uninstalling Bun must not
+    strand the helpers on a machine that still has a Node;
+    `ZCODE_ACP_RUNTIME=node` puts that Node first, as it does for an
+    ordinary launch) and takes the
+    password from the pipe, never from an argv — and asks on EVERY key ask,
+    never caching: the ordinary path reads the vault on each decrypt pass and
+    cipher op too, because the desktop may replace the key (a store reset, a
+    new sign-in), and a process still holding the old one can neither read
+    the store nor encrypt anything the desktop can open again (upstream fixed
+    exactly that in its own cipher). A failure is said once per process.
+    `openKeyringEntry` (keyring.ts) is the single home of the platform rule.
+    The hub itself changes identity the same way once it handed over in
+    place: a launchd-relaunched hub IS the ad-hoc executable, so a TCC grant
+    keyed to its code (the Automation ask of the Ghostty `osascript` path)
+    may need a new approval per build — unverified; probing it would put a
+    prompt on the user's screen.
+  - **Whatever is WRITTEN to disk names a dist file, never the executable** —
+    the executable sits at a cache path a newer build sweeps. The hub's
+    terminal script goes through `diskCliLaunch()`; its launchd job keeps the
+    argv it always had (`distFileLaunch` → an interpreter and
+    `dist/bin/hub.js hub`), and only a hub born inside an executable routes
+    that job through the dist's CLI entry. Same for the launch a STALE executable hands back:
+    the DIST builds the executable of the day (`compileInChild` — the dist's
+    own `__compile`, never the old binary's build logic), then the launch goes
+    to `<source>/dist/cli.js`. A Bun-hosted dist first hop therefore starts no
+    build but DOES take an existing executable, or that hand-back would
+    spend its whole life on the dist (a hub restarts rarely).
+  - **Nor is the executable's path HANDED to a process that keeps it** — the
+    retired Martty TUI used to keep its agent's argv for the window's whole
+    life; the desktop app replaced it, and the same rule stands for any future
+    long-lived launcher. Each spawn hands over to the executable of the day and
+    is replaced, so no interpreter stays parked. The cache root is resolved
+    ABSOLUTE for the same reason (`cacheEnv`): a relative `ZCODE_HOME` put a
+    relative path on the serve bridges the hub spawns in the workspace's
+    directory. Left as is, on purpose: `forgetCompiled` drops on ENOENT /
+    EACCES / EPERM / ENOEXEC, so a refusal that belongs to ONE caller's
+    sandbox (a profile denying exec of the cache path — this repo's own allows
+    exec) costs every launch the executable for a day (interpreted, as before
+    the feature); and the bound
+    of `compileInChild` kills the `__compile` child alone — a `bun build` that
+    hangs may outlive it, and its partial is the next build's to drop.
+  - **An executable names its own path only while its dist has not moved on**
+    (caught in review before release): the first build of the new dist sweeps
+    the old entry at once — UNDER the processes still running from it (a hub,
+    a serve bridge, an editor bridge: the inode lives on, the path is gone).
+    So once `standaloneIsStale()`, `packageLaunch` goes through the dist's
+    CLI entry (which finds the executable of the day) and
+    `inlineScriptLaunch` through a real interpreter; the hub's restart and the
+    serve bridges it starts after an upgrade otherwise died on ENOENT. A dist
+    that is merely GONE is not stale: the executable then keeps naming
+    itself, there is nothing else left to run. **The switch is read here
+    too** (caught in review 2026-12-12): a launch made from INSIDE a current
+    executable with `ZCODE_ACP_COMPILE=0` (or `ZCODE_ACP_RUNTIME=node`) is
+    handed to the dist entry the same way, without a build — a hub running
+    inside one names the executable for the bridges it starts, in a
+    login-shell env, past the dist entry that would have read the switch —
+    and only while that entry exists. **Its own FILE counts too** (review
+    2026-12-12): nothing left at the executable's path while its dist is
+    still there is stale as well — what a rollback finds after the newer
+    dist's build swept the entry; the fingerprints agree again, and processes
+    still running inside it would name a path that starts nothing (a hub's
+    respawn, the backend watchdog). A dist that is gone stays NOT stale,
+    whatever became of the file.
+  - **The handover REPLACES the process that started it — no interpreter is
+    left parked beside the bridge** (2026-12-12, measured on Node 22.23 /
+    22.24 / 24.24 and Bun 1.4.5): `replaceOrMirror` (src/runtime.ts) calls
+    `process.execve` (POSIX, Node >= 22.15, Bun) — the same pid, the stdio
+    it was started with, its own exit code and signals. Before, the first
+    hop (`node dist/index.js`: what every editor, terminal and launchd job
+    starts) stayed for the bridge's whole life to mirror the child's exit —
+    ~53 MB per bridge on Node (a parked Bun first hop is ~10 MB), as much
+    as the executable it started — and SIGTERM killed that first hop and
+    orphaned the bridge. Two facts the code stands on:
+    - **A failed `process.execve` is NOT an exception in Node — the process
+      ABORTS (exit 134)**, whatever the docs' "will never return, unless an
+      error occurred" suggests (Bun throws). So nothing reaches it on a
+      guess: `refusedByTrial` first starts the launch's own program once in
+      a child — `--version`, every stdio stream ignored, `BUN_BE_BUN=1` so
+      the executable answers as Bun, bounded at 5 s — and a refusal there
+      (ENOENT / EACCES / ENOEXEC / EPERM …) is the one the spawned handover
+      always met, with the same fallback and the same drop of an unusable
+      file. The trial costs ~10 ms; the Bun `detectBun` probed in this very
+      process is not tried again (`startedHere`). A trial that ran but did
+      not exit cleanly proves nothing: the launch falls back and the file
+      stays (before, such a launch died with the child's exit code).
+    - A replacement discards everything of the first hop without an `exit`
+      event — safe because both entries hand over before they touch stdin
+      (data an editor wrote before it waits in the pipe) and no module
+      registers exit-time cleanup (checked).
+      Where the process cannot replace itself (Windows, a Node older than
+      22.15) the launch is spawned and this process stays beside it to mirror
+      its exit — and on THAT path **Node THROWS most exec failures**: only
+      EACCES / EAGAIN / EMFILE / ENFILE / ENOENT arrive as an `'error'` event;
+      EPERM and the ENOEXEC of a damaged executable are thrown by `spawn`
+      itself, which the spawn path catches (caught in review 2026-12-12).
+    - **The file is looked for again between the proof and the
+      replacement** (review 2026-12-12): the trial takes time, and a build
+      that lands in it sweeps the file an older executable names — a
+      replacement that finds no file aborts (134), so that one launch falls
+      back instead of replacing.
+    - **A handover never carries `BUN_BE_BUN` on** (adversary finding
+      2026-12-12): the switch is set for ONE child, and only `dist/cli.js`
+      deleted it — `BUN_BE_BUN=1 node dist/index.js` handed the launch to the
+      executable in CLI mode, which read the bridge's own `server` as a
+      script name (`Script not found`, exit 1, no fallback).
+      `replaceOrMirror` strips an inherited switch from every launch that
+      names no environment of its own; a launch that names it keeps it, being
+      that very child (the executable acting as Bun for the dist entry).
+    - **A handover forwards a launch's arguments, except those of an entry
+      that reads none — the `zcode-acp-server` alias and `dist/index.js`**
+      (review 2026-12-12): each is the stdio server whatever follows it
+      (`resolveInvocation`, cli.ts; index.ts reads no argv), so `handOver`
+      gives the executable its entry alone. Forwarded, `--backend pi` after
+      either was nothing interpreted and started a pi relay once an
+      executable existed.
+  - **`BUN_BE_BUN=1 <executable> -e <script>` (or `--smol file.js`) is how
+    the executable acts as Bun** — the backend watchdog, and the last resort
+    when no interpreter is left; `dist/cli.js`'s main deletes the variable
+    first thing so it never reaches a grandchild. That resort serves ONE
+    child: whatever it starts in turn finds no interpreter either. Left as
+    is — on a machine with neither Bun nor Node the `zcode` backend cannot
+    run at all.
+  - **`BUN_BE_BUN=1` turns ANY Bun-built executable into the Bun CLI — never
+    start one with free-form words (incident 2026-12-12)**: a reviewer's
+    throwaway probe executable, started as `BUN_BE_BUN=1 <probe-exe> a b`
+    with the shell's cwd silently back at the repo root, ran `bun add b`
+    there — package.json (`+b`, `+trustedDependencies`), a `bun.lock`,
+    node_modules relaid by Bun, and through Bun's lifecycle the REAL
+    `postinstall`: an executable built into the real
+    `~/.zcode/v2/acp-compiled/` and `POST /api/upgrade` to the LIVE hub,
+    which restarted onto it. A probe of a compiled or Bun-built binary is
+    ONE command that starts with `cd <scratch> &&` and runs under `env -i`;
+    the cwd an earlier shell command left is never assumed. The repair:
+    `git checkout -- package.json pnpm-lock.yaml`, drop `bun.lock`, then
+    `pnpm install --frozen-lockfile --ignore-scripts` — left undone, pnpm's
+    verify-deps re-writes the lockfile from the modified package.json at
+    the very next `pnpm exec`.
+  - **A fresh executable is trusted only after it has served a launch**: it
+    must print this build's version for `--version` (the build-time constant
+    parsed and main ran) AND answer an ACP `initialize` as `server` in an
+    empty home — the bridge's whole module graph loaded; a bundle failing
+    only there would take every editor launch down with it, since the launch
+    BECOMES that executable — before the rename, and `build.json`
+    is written last, so a half-installed entry is never picked up. **Then it
+    is started once more AT ITS FINAL PATH** (`--version`, result ignored;
+    2026-12-12): macOS assesses a new executable once, about a second, PER
+    PATH — the rename voids the assessment the checks just paid at the build
+    path — and left to the first launch it cost 1.0–1.4 s at the ACP
+    handshake of exactly the launch a user watches after an upgrade
+    (measured on an npm-installed bin link: 1366 ms → 147 ms; the launch
+    after a background build 1015 ms → 102 ms; the build itself 2 → 3 s). A
+    start that fails THERE still installs: the file served the same start at
+    its build path, and the next launch's trial reports and drops it. The build
+    child runs in the package's own directory, never in the project the
+    launch came from. The key hashes the dist fingerprint + package root +
+    platform (two installs never share an entry); the sweep after a
+    successful build removes entries whose source moved on, record-less dirs
+    older than 10 min and aged started records — a superseded entry younger
+    than those 10 minutes is left until the next successful build, the grace
+    being unable to tell it from an interrupted install — and touches
+    nothing that is not named by a key. Windows never compiles — an explicit `buildBlocker`
+    answer (`windows`, force included), not a failed Bun lookup.
 - **Desktop 3.12+ writes user-added models to `provider_config.json` and legacy
   config.json has STOPPED syncing — the dropdown must union both, EXCEPT custom
   providers where the personal list is authoritative** (observed
@@ -871,6 +1209,50 @@ true }))` with a matching pin means the interpreter gate. **Every desktop
   The bridge cannot and must not work the refusal around — it is the
   provider's verdict on the content; compaction is no way out either (its
   request carries the same context).
+- **A task-index row can outlive its conversation, and the App has no way to
+  drop it — `POST /api/maintenance/orphan-archives` is the bridge's answer**
+  (2026-12-09): the desktop App's archive management deletes a session
+  through the CLI's v4 face, whose preview walks the STORE's own `session`
+  table and answers `not-found` when the row is absent
+  (`bootstrap/.../session-data/permanent-deletion.ts`, `listOwnedSessionTrees`
+  in `adapters/.../session-store/repositories/sessions.ts`) — and upstream has
+  NO "the bytes are already gone, drop the index row" path
+  (`completePermanentDeletion` runs only after a successful delete). So a CLI
+  store that was rebuilt/migrated strands `tasks-index.sqlite` rows in the
+  archive page reporting `archives.reason.not-found` forever (observed
+  2026-12-09: 279 archived rows, ALL with `cli_created_at` — Host-written —
+  and ZERO present in `~/.zcode/cli/db/db.sqlite`, whose oldest session is
+  ~3 months younger than the oldest such row). Do not chase this as a bridge
+  write-timing bug: the bridge's own `session/new` rows carry no
+  `cli_created_at`, and the desktop task query hard-filters
+  `cli_created_at IS NOT NULL` (`taskIndexRepo.ts`), so bridge rows are
+  invisible to the App and never archived. The sweep's rules, each load-
+  bearing: the VERDICT comes from the backend's v4 deletion preview alone
+  (`src/remote/orphan-archive-endpoint.ts` — `not-found` or `completed` ⇒
+  `dead`, everything else INCLUDING a preview failure ⇒ `alive`), so this
+  repo never learns the CLI schema; the HUB owns the row write
+  (`deleteTaskRows`) and only after a `dead` verdict; candidates default to
+  archived rows, `includeLive` is opt-in, and rows younger than a day stay
+  out (a session created but not yet prompted has no store row yet and
+  previews like a lost one); only index rows are removed, so the route is
+  NOT gated on `delete.purge` (no bytes are destroyed); and a bridge that
+  answers fewer ids than asked leaves the rest `skipped`, never removed.
+  **Never ask the preview per root, and never per workspace** (caught in
+  review before release): for a root that still holds artifact files the
+  preview runs upstream's artifact reference scan — 13 synchronous
+  full-table scans, 27 s for the heaviest one on the observed 7.4 GB store,
+  blocking the asked backend's event loop — so the per-root first cut burned
+  its whole 30 s timeout on every live session (62% of the observed visible
+  rows) and answered nothing. The bridge therefore pre-filters with
+  `probeGoneBackendSessions` (the #376 oracle, `session/list {sessionIds}`:
+  a session the store still LISTS is alive by construction) and sends only
+  the no-longer-listed ids to `deletionPreviewBatch` (≤ 100 per call; the
+  scan runs once per BATCH, which is why that face exists). The hub asks ONE
+  fresh ZCode serve bridge for the whole sweep (`pickSweepBridge` — the store
+  is machine-wide): the per-workspace first cut incubated a backend per
+  project (53 on the observed machine) and asked the live ones. And one
+  request covers the whole scope — a capped window starting at the first row
+  never advances past a run of rows that are all alive.
 - **Auto-compact runs DETACHED from the turn that armed it — do not re-couple
   them**: `runOneTurn` arms it on end_turn; the `finally` starts it only AFTER
   `pendingTurns` cleanup + `running:false` (`runAutoCompactDetached`). The old
@@ -964,12 +1346,11 @@ true }))` with a matching pin means the interpreter gate. **Every desktop
   2026-12-09: no vitest file runs under Bun at all, even started safely, so a
   Bun host is verified by a targeted probe under a closed HOME, never by the
   suite);
-  the same setup DELETES `ZCODE_ACP_REMOTE_ORIGIN` /
-  `ZCODE_ACP_TUI_CLI_PID`, because a vitest run started from inside an
-  incubated TUI inherits them and the session-close endpoint would signal the
-  REAL window's process tree from a test (observed live 2026-09-08 — the run
-  killed its own host window). Keep new tests store-safe by default and don't
-  bypass the setup file.
+  the same setup DELETES `ZCODE_ACP_REMOTE_ORIGIN`, because a vitest run
+  started from inside an incubated bridge inherits it and the session-close
+  endpoint would signal the REAL process tree from a test (observed live
+  2026-09-08 — the run killed its own host window). Keep new tests store-safe
+  by default and don't bypass the setup file.
 - **The bridge's data root has a MIDDLE rung: `ZCODE_DATA_BASE_DIR`** (source
   2026-12-08, v4.2.0): `zcodeHomeDirFor` (utils.ts) resolves `ZCODE_HOME` >
   `$ZCODE_DATA_BASE_DIR/.zcode` > `~/.zcode` — the backend's own order for the
@@ -1327,38 +1708,18 @@ generation, revision, lastError}` with states unloaded/starting/ready/
   instance" gesture resurrected through the same hole; a wedged or
   unreachable bridge falls back to hub-side stamps + the durable record on
   the advertised spelling.
-- **User-level TUI env does NOT reach hub-incubated windows by itself — two
-  gates, both must pass** (observed 2026-09-21: `DSH_TUI_STATS=tokens,context`
-  exported in the user's shell never filtered the composer dock in a
-  hub-incubated CLI window — every segment still rendered). Gate 1: the
-  terminal shell inherits launchd's environment, NOT the hub's and NOT the
-  user's interactive shell, so `terminalTuiScript` (hub-server.ts) re-exports
-  an allowlist — `ZCODE_ACP_*` plus `MARTTY_PASSTHROUGH_ENV`
-  (`DSH_TUI_AUTOPROMPT`, `DSH_TUI_STATS`); martty's INTERNAL vars
-  (`DSH_TUI_ATTACH_TOKEN`, `DSH_TUI_FORCE_TCP`) must never widen the list.
-  Gate 2: the hub is a detached daemon whose birth env predates most shell
-  exports, so the env value alone goes stale on every hub rebirth — the same
-  lesson as the terminal prefs. `incubateServe` therefore resolves the value
-  live per incubation through `tuiStatsSegments` (settings.ts: user config
-  `tui.stats` > `DSH_TUI_STATS` env), and `runTui` injects the same resolved
-  value into its martty spawn so a direct `zcode-acp` launch honors a
-  file-only setup. New user-facing martty env knobs must be added to
-  `MARTTY_PASSTHROUGH_ENV` AND resolved through a settings.ts accessor —
-  an env-only knob silently works from a shell and fails from every
-  hub-opened window.
 - **Login-shell env completion must be NON-INTERACTIVE, and its PATH must be
   unioned — never caller-wins** (`src/remote/login-shell-env.ts`,
   `envWithLoginShell`; wired at the hub spawn `endpoint.ts`, the hub's
   per-incubation env `hub-server.ts`, and the backend spawn `server.ts`).
   Observed 2026-09-23 (#242, released 0.47.2): the probe shipped as
-  `zsh -ilc 'env -0'`, and every hub-incubated CLI window froze COMPLETELY —
-  no keyboard, no mouse, not just "messages queued" (the whole TUI; a manual
-  session resume then aborted too — one root cause, same fix). (a) The shell
-  must not be interactive: `-i` arms job control / zle / prompt / terminal
-  modes inside a process that only wants a value back, and it runs INSIDE a
-  live TUI window's process tree (martty → bridge), where that is exactly
-  wrong — several rc tools (compinit, autosuggestions, orbstack) assume a
-  terminal it does not have. Use a login shell that sources the rc explicitly
+  `zsh -ilc 'env -0'`, and every hub-incubated serve bridge froze COMPLETELY —
+  a manual session resume aborted too — one root cause, same fix. (a) The
+  shell must not be interactive: `-i` arms job control / zle / prompt /
+  terminal modes inside a process that only wants a value back, and it runs
+  INSIDE a live bridge's process tree, where that is exactly wrong — several
+  rc tools (compinit, autosuggestions, orbstack) assume a terminal it does
+  not have. Use a login shell that sources the rc explicitly
   (`. "$HOME/.zshrc"` guarded by `[ -r ]`, then `env -0`): the toolchain paths
   live in `~/.zshrc` (interactive-only), so it is sourced EXPLICITLY, which
   gets every path with none of the interactive state (`zsh -lc` alone loses
@@ -1369,97 +1730,25 @@ generation, revision, lastError}` with states unloaded/starting/ready/
   unrelated vars (JAVA_HOME, PROMPT, mise session state). Non-env names are
   rejected (an rc that prints to stdout would glue noise onto the first
   record). (c) Do NOT force a `cwd` on the backend spawn (the reverted half of
-  #242): the directory already arrives by INHERITANCE — the TUI `.command`
-  script `cd`s before exec (terminalTuiScript) and the headless serve spawn
-  passes `cwd` (defaultSpawnServe) — and one backend process serves EVERY
-  session, so a single `projectCwd()` is both redundant and wrong for
+  #242): the directory already arrives by INHERITANCE — the headless serve
+  spawn passes `cwd` (defaultSpawnServe) — and one backend process serves
+  EVERY session, so a single `projectCwd()` is both redundant and wrong for
   multi-session cases.
+- **The embedded Martty TUI is RETIRED; the desktop app replaced it**: bare
+  `zcode-acp` launches the ZCode ACP desktop workbench (`src/desktop-app.ts`,
+  probing platform install paths; `ZCODE_ACP_APP_PATH` overrides), falling
+  back to the stdio server without a TTY. `tui`/`repl` subcommands, the
+  `martty` dependency, hub terminal incubation scripts, quota dock refresher
+  and tab-title logic are gone. Do not reintroduce TUI-specific gates.
 - **User remote prefs live in `~/.config/zcode-acp/config.json`, NOT env**:
   the hub is a detached daemon that idle-exits (~10 min) and is re-spawned by
   whichever bridge needs it next, so its birth env rotates between
   GUI-launched editors (no shell vars) and interactive shells — env-carried
-  preferences (terminal app!) drifted with every hub rebirth. Precedence per
-  field: config file (`remote.*`, XDG aware) → env var → default; env stays a
-  full fallback so existing setups keep working. Terminal prefs are re-read
-  LIVE at every incubation (`remoteTerminalPrefs`); token/ports apply when the
-  hub is next (re)born. Per-process plumbing (`ZCODE_ACP_REMOTE_ORIGIN`,
-  `_PIN_CWD`, `ZCODE_ACP_RESUME_SESSION`) is deliberately env-only — per-role
-  state, never file-configurable. The TUI script's env embedding is still
-  load-bearing for file-less setups (the .command shell sources no rc).
-- **Warp CAN be driven programmatically — don't regress it to "unsupported"**:
-  it refuses `.command` files (warpdotdev/warp#1917) and its `warp` CLI is
-  agent-only, but its URI scheme EXECUTES a script: `open -a Warp
-"warp://action/new_tab?path=<script>"` opens the script as a new tab in
-  Warp's default mode and runs it (source: warp's open-source
-  app/src/uri/mod.rs → open_file; verified on 0.2026.09.02). That is the
-  `warpUri` launcher in hub-server.ts; Preview = `warppreview://` + the
-  "Warp Preview" bundle. #1917/#3959 describe only the missing .command/CLI
-  paths, which made Warp look impossible for a long time.
-- **The interactive CLI is Martty, a dependency — never hand-roll UI here**
-  (ADR-0020): bare `zcode-acp` spawns `martty --agent node --agent-arg
-<dist/index.js>` (src/tui.ts); the in-house Ink REPL was deleted wholesale.
-  Martty folds chunk-delta replay (`user_message_chunk`/`agent_message_chunk`)
-  only when the updates arrive AFTER the response on a load/resume path it
-  initiated (complete user_message/agent_message updates never fold — verified
-  0.2.35; this holds for the boot `session/new` interception too — chunks
-  post-response DO fold). Martty STEERS through `_session/steering` (its
-  `steer_route` picks SessionSteering whenever the bridge's initialize
-  advertises `_meta.steering.supported`; Send Now / Ctrl+X) and keeps its own
-  pending cell as the rendering of an injected steer (`steer_ext_deferred`:
-  injected/startedNewTurn → the agent owns it, the cell stays; anything else
-  → hide + client-side requeue). The bridge's steer-drain echo
-  (`echoSteeredInputs`) therefore EXCLUDES the steering client's connection
-  root (`steerEchoSuppressedRoots`, recorded by the steering handler on an
-  accepted ack) — an unconditional echo would double-render in martty.
-  Martty's welcome banner, however, paints INSTEAD of
-  the transcript (`ui.rs draw_chat`) and only dives on submitted text, so a
-  boot-resumed TUI showed its replayed history only after the user's first
-  message. Fix (bridge-side, no upstream dependency): the hub incubates resume
-  TUIs with `DSH_TUI_AUTOPROMPT=BOOT_RESUME_TRIGGER` ("resume session" — plain
-  text on purpose: `/` would hit martty's slash dispatch before agent caps are
-  known, `!` runs a local shell). Martty auto-submits it at boot — banner dives
-  immediately, the text queues until the bind — and `runPrompt` answers it with
-  a one-line ack and `end_turn` (no model turn); the ack MUST emit
-  `$/zcode/turnState { running: false }` before returning, or martty remains
-  stuck in `RunState::Running` and queues all subsequent user prompts
-  indefinitely ("remote-launched CLI unresponsive to input", observed
-  2026-09-23; slash-command early returns and compact-busy share the same
-  running:false settlement). The one-shot is scoped to the
-  booting CONNECTION (`connectionContext` identity, like the prompt-echo
-  exclusion): a phone app attached to the same bridge during the boot window
-  and prompting first must not spend or disarm it — a global "first prompt"
-  flag let the app's prompt race ahead and the trigger LEAKED TO THE MODEL as
-  a real prompt (observed live; the backend record showed both "hi" and
-  "resume session" as user messages). Only the same connection submitting
-  something else first disarms (the auto-submit was lost). The ARM side must
-  be per-connection too (2026-09-23, mobile create/resume): both arming
-  sites gated on the STICKY `isMarttyClient`, so after the TUI's initialize
-  the PHONE's create-bind claim ALSO passed the gate and re-pointed the arm
-  at itself, and a phone winning the boot-resume env race armed NOTHING —
-  either way the TUI's auto-submit missed the ack and reached the model.
-  Arms now gate on `marttyConnectionRoots` (the per-connection set), plus a
-  first-prompt fallback: a martty connection's FIRST prompt equal to the
-  trigger acks even unarmed (`connectionPromptSeen`, non-martty never
-  matches — the app typing the same words is real input). `marttyClientSeen`
-  (sticky) replaces clientName for martty gating — clientName is
-  last-write-wins across multi-client attaches and an app's initialize can
-  land between the TUI's initialize and its session/new. Its `/resume` prefers
-  session/resume (no replay by ACP design), so `resumeSession` pushes a 200-message turn-aligned chunk tail
-  deferred past the response via `setImmediate`, gated on
-  `clientInfo.name` ≈ martty — editors replay via session/load themselves and
-  would double-render. Martty passes its full env to the spawned agent, which
-  is how ZCODE_ACP_RESUME_SESSION reaches the bridge. `zcode-acp tui --check`
-  (= `martty --check-runtime` over the built bridge) is the CI smoke.
-- **Martty never sets a terminal title — the bridge does it (OSC 0 via
-  /dev/tty)**: martty's binary contains no SetTitle/OSC sequence, so a
-  CLI-launched or hub-incubated window otherwise stays named after the command
-  ("node"). `src/terminal-title.ts` refreshes the tab at every title lifecycle
-  point (session/new fallback = project dir name, first-prompt auto-title,
-  adoptStoredTitle on resume/load, remote rename). Do NOT remove the two
-  guards: the `marttyClientSeen` gate (a Zed extension host launched from a
-  shell HAS a controlling tty — writing there hijacks an unrelated terminal)
-  and the `process.env.VITEST` no-op in `ttyTitleIo` (a local vitest run
-  shares the developer's real terminal; titles would flash during tests).
+  preferences drifted with every hub rebirth. Precedence per field: config
+  file (`remote.*`, XDG aware) → env var → default; env stays a full fallback
+  so existing setups keep working. Token/ports apply when the hub is next
+  (re)born. Per-process plumbing (`ZCODE_ACP_REMOTE_ORIGIN`, `_PIN_CWD`) is
+  deliberately env-only — per-role state, never file-configurable.
 - **`session/stop` was IGNORED by the Aug-28 0.16.5 build; 0.16.9 FIXED it —
   keep the dual stop anyway** (source 2026-09-21: `sendPrompt` now registers
   `record.activeAbortController` synchronously at accept,
@@ -1955,6 +2244,38 @@ suppressed` warn — treat that line as "the id bridge failed again". Do not
   belt is what keeps the NEXT silent id drift from double-rendering every
   reply. Reproduction/discrimination tooling: `.zcode/scratch/probe-duplicate/`
   (a stdio-ACP probe that records every agent_message_chunk's messageId).
+- **A turn that skipped its completion diff leaves its messages after the
+  differ's anchor — a backend-owned turn must baseline them before its own
+  (2026-12-11, "回合最后的消息还是重复展示")**: `runEventTurn`'s early
+  exits — a user stop, a failed turn, a stall recovery — return before the
+  completion diff, so nothing marks that turn's messages seen and the anchor
+  stays where the previous completion left it. The prompt pipeline
+  re-baselines the history on every entry (`differ.markSeen(await
+fetchMessagesSinceAnchor(…))` in `runOneTurn`), which is why the next
+  PROMPT was always clean; `runOrphanTurn` (src/v2/orphan.ts) entered the
+  same loop at the backend's `turn.started` with no baseline, so the adopted
+  turn's own completion diff — scoped to `afterMessageId:
+differ.historyAnchor` — read the stopped turn's messages too and replayed
+  its reply under its own (the fresh translator knew neither id, and
+  `resetTurn()` had emptied the content belt's ledger). Observed twice live:
+  the next prompt queued behind a RUNNING turn (the v4 `sendText` path — no
+  pipeline), ESC ended that one, and the queued turn began as a
+  backend-owned one 177 ms later. NOT #527's case, which streamed one delta
+  twice DURING a turn (the forwarder and the loop). Fix: `ProjectionDiffer.
+residue` — raised at every `runEventTurn` entry, lowered only when a
+  completion diff read the store — and `baselineResidue` in `runOrphanTurn`,
+  which reads the window ONCE and only while the flag stands (a cold
+  `session/messages` is 10 ms–2 s; every adopted turn used to pay none). It
+  marks seen everything before the adopted turn's OWN first message
+  (`info.id === turn.started.messageId`, or an assistant row whose
+  `parentMessageId` is that id), so the completion diff still reads the
+  turn's own messages for text that never streamed. A start that names no
+  message id (a rewind replacement) is baselined not at all — it cannot be
+  told from the residue; a failed read leaves the flag for the next entry.
+  Two rules: a new entry into the loop that is not the prompt pipeline
+  baselines the residue first, and a baseline taken after a turn started
+  stops before that turn's own messages. Tests: `tests/v2-prompt.test.ts`
+  ("v2 backend-owned turns").
 - **Desktop 4.0.0 / CLI 0.18 gates coding-plan model requests behind CLIENT
   REQUEST SIGNING — the bridge serves the signing credential, and a key the
   signer cannot parse kills the turn in-process (#450, 2026-11-30)**:
@@ -2155,20 +2476,11 @@ sign_type:"SIGN"}` and payload `{token_use:"project_access", api_key}`
   most recent sessions across ALL workspaces (upstream default limit), so an
   old conversation was never found; a backend rejecting the key (strict zod)
   falls back to the bare listing.
-- **Releases are fully automated** (release-please + npm OIDC trusted
-  publishing, zero npm secrets): land conventional commits on `main`, merge
-  the `chore(main): release X.Y.Z` PR, and tag + GitHub Release + npm publish
-  happen by themselves. Never hand-bump `package.json` version. **After the
-  release PR merges: local sync FIRST, publish check LAST** — `git pull` +
-  `pnpm build` (the hub auto-upgrades) right away; the release commit is on
-  `main` the moment the merge lands, so the local sync needs nothing from the
-  publish job, while `npm view` lags the CDN by minutes — watching the job or
-  waiting on npm first only stalls the local update (a recurring miss, last
-  at v0.83.0). A publish failure with 404 on PUT is an npm-side
-  trusted-publisher mismatch, not the workflow. Public doc:
-  `docs/RELEASING.md`; routine flow (gh write prefix, post-merge order) +
-  setup + troubleshooting: `.zcode/docs/releasing-runbook.md` (gitignored) —
-  read it BEFORE releasing.
+- **Releases: the process lives in `.zcode/docs/releasing-runbook.md` alone.**
+  Read it before any release work and follow its steps in order; do not
+  restate them here (a restatement at this spot was cut off from what an agent
+  session receives, and the local sync was skipped at v0.83.0, v0.116.4 and
+  v0.116.5).
 - **A Relay Bridge serves BOTH faces; its V1 face is a contract change on the
   same relay (ADR-0040, 2026-12-05)**: `relayRouter` (src/relay/run.ts) hands
   the connection to the SDK's protocol router exactly as the ZCode bridge
@@ -2217,7 +2529,8 @@ sign_type:"SIGN"}` and payload `{token_use:"project_access", api_key}`
   — a table field must exist for every transport an engine may declare.
 - **A relay turn publishes ADR-0037's clocks, measured from the relay's own
   frames** (2026-12-09, `src/relay/turn-clock.ts`): `turnMs` = answer − send,
-  `llmMs = turnMs − union(tool windows, open asks)`, published on the idle
+  `llmMs = turnMs − union(tool windows, open asks, first-output waits)`,
+  published on the idle
   `state_update` as `_meta.zcode.{turnMs,llmMs}` beside the usage and on the
   V1 prompt result as `_meta.zcode.usage.llmMs` — only for a turn that
   reported usage. An upstream that sends its OWN idle `state_update` keeps
@@ -2225,15 +2538,131 @@ sign_type:"SIGN"}` and payload `{token_use:"project_access", api_key}`
   sake (a contradicting `stopReason` is the older risk), so such an engine's
   clocks reach the prompt's sender alone — the pi adapter sends no
   `state_update` and does not hit this. Before this, relay engines showed no
-  tps at all (the clients
-  divide output tokens by `llmMs`, else by the wall clock). Two differences
+  tps at all. Two differences
   from the ZCode face, each deliberate: a tool window opens at `in_progress`,
   not at the first `tool.updated` (the pi adapter emits `pending` while the
   model still streams the call's arguments — the model's time), and an
   upstream ask (a permission prompt, a question) is a window of its own,
   because the pi adapter's approval runs in the `tool_call` hook BEFORE any
   `in_progress` — without it every tool-approval wait on pi read as
-  generation time.
+  generation time. BOTH faces also drop each model request's wait for its
+  FIRST output (ADR-0037 amendment, 2026-12-10 — `EventTranslator` and
+  `TurnClock` alike): the window runs from the request's start (the turn's,
+  or the moment the last tool window closed) to the first non-empty output
+  delta, and it is booked ONLY by a SECOND frame of that request — a lone
+  frame carries output made during the wait (a one-chunk answer read
+  327 tok/s without that rule), and a request that streamed nothing keeps
+  its wall time. GLM's first frame lands 2–4 s into every request, so a
+  one-tool turn read 14 tok/s against a real 108. An engine that BILLS
+  thought tokens would read HIGH under that rule (the thought is made before
+  the visible answer, inside the leading waits, and `outputTokens` may count
+  it), so the relay keeps the OLD clock for such a turn
+  (`TurnClock.finish(usage)`: `thoughtTokens` above zero keeps every wait).
+  Do not try to exempt engines that stream their thought by counting the
+  thought characters shown: Antigravity's whole thought landed as ONE
+  245-character chunk for 227 billed tokens. A 27-token turn there is 25
+  thought tokens and "OK" — `thoughtTokens` is a subset of `outputTokens`,
+  never add them. The ZCode face has no such signal (the backend reports no
+  reasoning count for GLM, whose reasoning streams), so a provider with
+  hidden reasoning reads high there.
+- **The bridge computes the turn rate and the clients only display it
+  (ADR-0037 amendment, 2026-12-11)**: `tps` — `outputTokens` per second of
+  `llmMs`, one decimal, of `turnMs` where the LLM clock is not positive
+  (`turnRate`, src/turn-rate.ts) — rides where the clocks ride: the idle V2
+  snapshot's `_meta.zcode.tps`, V1's END `turnState.tps`, the prompt answer's
+  `_meta.zcode.usage.tps` (both faces). A turn that reported no output tokens
+  publishes none. A client no longer divides for itself: an old client
+  ignores the field, a new client on an old bridge falls back to its own
+  division off the clocks, which are still there.
+  **A live rate is the ZCode face's alone**: while a turn runs, the loop
+  republishes the turn's rate so far on the RUNNING V2 snapshot every 5 s
+  (`TURN_RATE_INTERVAL_MS`; no timer of its own — `runEventTurn`'s 500 ms
+  poll is the clock, `noteV2LiveTurnRate` → `emitV2StateSafe`). It is the
+  same quantity as the final figure, so the readings converge on it: the
+  chain's finished turns by their reported counts and clocks, the turn under
+  way by its stream — text, reasoning and tool-argument deltas estimated at
+  0.85 tokens per CJK character and 0.25 per other UTF-16 unit
+  (`estimateOutputTokens`, fitted on 365 completed requests in the session
+  store; "four characters per token" reads about four times low on
+  Chinese). A running tool changes nothing: numerator and clock both stand
+  still. No reading until the CHAIN's clock has run 1 s
+  (`TURN_RATE_MIN_CLOCK_MS` — a chain turn opens on its predecessor's final
+  figure, not on nothing), none while an ask is open (this face's clock
+  keeps a question's wait, and a rate falling while the user thinks reads as
+  the model slowing), none from a held prompt, none after a cancel. The END
+  transition drops the live figure (`dropLiveTps`, holders or not), so no
+  later busy window — a foreign turn, a compaction, the next prompt — opens
+  on the previous turn's. V1 gets no live notifications; a relay engine gets
+  the final figure alone (an engine may hand its thought over once, as a
+  summary, so its tokens cannot be estimated from the stream). A cancelled
+  or degraded turn publishes no rate: its usage is cleared with its clocks.
+  Tests: `tests/turn-rate.test.ts` (the figure and where it rides),
+  `tests/event-translator.test.ts` ("live turn rate"),
+  `tests/v2-prompt.test.ts` ("v2 live turn rate").
+- **The relay's replay contract is the CLIENTS' one: `_zcode_tail`, not `start`
+  (2026-12-11)**. The product clients attach with
+  `replayFrom: {type:"_zcode_tail", limit:30}`; their reconcile re-entry OMITS
+  `replayFrom` altogether (zcode-acp-app `acp_client.rs:739-741`, React
+  `appStore.ts` `load(0)` — never `_zcode_tail` with `limit: 0`, which the
+  ZCode face refuses). The relay used to accept `start` alone and answer
+  -32602 to everything else. Every agy conversation was therefore
+  un-restorable from the app — the attach failed, nothing replayed ("恢复后是
+  空的"), and because `track()` runs only after a successful open the id never
+  entered `known`, so the next prompt answered `-32002 session not found`
+  ("会话ID错误"). Both halves reproduced live on the frontend workspace before
+  the fix. Invariants:
+  - **A tail is SLICED from the engine's store, never cut out of an upstream
+    replay**: `session/load` replays the whole history and a v1 agent marks no
+    boundary, so `src/relay/history-slice.ts` folds the store's frames the way
+    a CLIENT does (zcode-acp-app `replay.rs` `apply_one`, React `applyOne` —
+    the same fold; identical to both on all 33 stored conversations) and
+    slices on turn starts. Consecutive same-role text chunks are ONE message;
+    a tool row joins the trailing assistant message only when that message's
+    last part is itself a tool — after text it opens its own. A turn starts
+    at the FIRST user frame of a run only: consecutive user frames (`/compact`
+    sent right before the next prompt, two prompts with no reply between — in
+    2 of the 33 stored conversations) are ONE bubble to a client, and a slice
+    that opened at the second cut it in two (90 of the 1034 boundaries the
+    slicer can produce on the stored conversations; 0 since).
+    `totalMessages` is that fold's count — the number the clients' reconcile
+    compares between two attaches. Frames carry no message ids, so
+    `lastMessageId` is null.
+  - **`_zcode/session/load_earlier` is part of the same contract** — a sliced
+    attach has nowhere else to page from. It reads the same store, marks every
+    frame `_meta.zcode.earlierPage` (the clients' live-vs-page routing), and
+    answers `cursor expired` (-32602) when the store shrank under the cursor.
+    It is registered on EVERY engine and answers -32601 itself when the engine
+    has no store: a method that silently vanishes leaves a client's
+    `Method not found` with no way to tell "not supported" from "bridge too old".
+    A page is OLDER than the view and is never observed into the transcript
+    cache: `RelayTranscript` is newest-last and appends, so the first version
+    of `loadEarlier` put paged turns after the newest ones in every Session
+    Handoff of a relay conversation.
+  - **A store slice is not a replay window**: it is read from disk, not
+    streamed by the agent, so it needs only `session/resume` upstream and
+    cannot capture a live turn's frames — the "no load over a streaming
+    prompt" rule does not apply to it. The store is read on two attaches
+    alone: one that asks for history, and the reconcile attach (`replayFrom`
+    omitted) on an engine that can serve a slice. The latter replays nothing
+    — not even a `replay_complete` — and answers the SAME `replayMeta` the
+    tail attach would (the empty slice a limit of 0 builds, plus
+    `turnActive`), so the clients' "unchanged" shortcut fires on a relay as
+    on the ZCode face. 0.116.2 answered none there: every re-entry read
+    "history moved" and cleared the painted view to replay the tail
+    wholesale. `turnActive` is the half that keeps a mid-turn re-entry honest
+    — the store holds nothing of the running turn, so the count alone reads
+    "unchanged". A store that cannot be read fails nothing: the attach opens
+    the session and answers no `replayMeta`, and the client falls through to
+    a tail attach. The decode is 7–26 ms cold on the largest stored
+    conversation (69.8 MB) and 1–3 ms warm.
+  - An engine with `loadSession` but no `session/resume` cannot serve a slice
+    (its only open replays everything), so its own replay stays the source.
+    Tests: `tests/relay-server.test.ts` ("session/resume replay contract").
+  - **The engines with a store are antigravity
+    (`src/engines/antigravity/history.ts`) and pi (`src/engines/pi/history.ts`,
+    2026-12-13 — the pi Gotcha)**: `relayHistory` (src/relay/run.ts) hands
+    `runRelay` the one for its engine and none to any other, which keeps the
+    notice.
 - **Auto-compaction on a relay is HOST-TRIGGERED: the bridge decides when, the
   engine how** (2026-12-09): `autoCompact.threshold` /
   `ZCODE_ACP_AUTO_COMPACT_THRESHOLD` now apply to any relay engine whose agent
@@ -2261,6 +2690,40 @@ sign_type:"SIGN"}` and payload `{token_use:"project_access", api_key}`
     synthesized), and pi itself compacts nothing without a window — manual
     `/compact` still works. pi's own mid-turn compaction (its `compaction.*`
     settings) is untouched and still wins where it triggers first.
+- **A relay's ONE declaration to its upstream stands for every connection it
+  will ever hold — what the upstream sends on that word is served PER
+  CONNECTION, never broadcast** (2026-12-09, ADR-0040's amendment). The
+  relay's `initialize` (src/relay/upstream.ts) declares `elicitation: {form:
+{}}` and `session: {compaction: {}, cursors: {}}` beside the `fs` /
+  `terminal` refusals, because an engine that honours the declaration gates on
+  it: the pi adapter sends a form, a compaction row and a cursor only to a
+  client that said it may, so — undeclared — the feature was missing on every
+  client however capable. Three rules keep that one declaration safe for every
+  engine:
+  - A `compaction_update` / `cursor_update` reaches a V1 connection only on
+    its own word (`shapedFor`, as a `notice` already did); V2 gets both as
+    they came. A compaction a V1 connection cannot take as a row is NOT
+    dropped: it reaches it as one line of text (`compactionNotice` — the
+    notice itself to a `session.notices` advertiser, an agent message to
+    anyone else, no summary). An engine that reports rows sends no notice, so
+    dropped, the compaction went by silently on every editor (Zed) where the
+    pi adapter's notices had shown it — the first cut's test pinned "the
+    editor heard nothing". A cursor has no text to give and is dropped.
+  - An upstream's `elicitation/create` is asked of the connections that
+    declared `elicitation.form` alone (`RelayInteractions`; a V1 connection's
+    word is recorded at its `initialize`). Clients attached and none able: the
+    ask FAILS at once (-32601) — the interaction timeout is "forever" unless
+    configured, so a hold would never end. Nobody attached: it HOLDS like a
+    permission; a client that can take a form is asked when it re-attaches,
+    one that cannot is not sent it and ends the wait with the cancel a
+    timeout would have given. The old broadcast was harmless only while a
+    compliant upstream was told nothing and never asked.
+  - A relay mints the id it reports a prompt's row under (`job.messageId`),
+    and that id rides the upstream `session/prompt` as
+    `_meta.zcode.messageId` for an engine that anchors fork cursors on it —
+    the client hangs the cursor on the row it was reported. A system job (the
+    host-triggered compaction) reports no row and carries none. `session/fork`
+    forwards a V2 `cursorId` to the upstream verbatim.
 - **The Universal Entry's engine router wraps the stdio connection ALONE
   (ADR-0041)**: `EngineRouter` (src/relay/engine-router.ts) sits between the
   byte stream and the protocol router at the parsed-message level —
@@ -2270,11 +2733,12 @@ sign_type:"SIGN"}` and payload `{token_use:"project_access", api_key}`
   - **The hosted child is the RELAY**, `zcode-acp server --backend <kind>`
     through `runtimeSpawnParts(distCliEntry(), …)` (hosted-relay.ts) — never
     the upstream agent directly, and never a plain `node cli.js` hop (that
-    re-execs to bun and leaves a Node parent per relay). Its env is
+    hands itself over first, and where a process cannot replace itself —
+    Windows, a Node older than 22.15 — leaves that Node parked beside every
+    relay). Its env is
     `hostedRelayEnv`: the host's per-role vars (`ZCODE_ACP_REMOTE_ORIGIN`,
-    `_REMOTE_PIN_CWD`, `ZCODE_ACP_RESUME_SESSION`, `_BOOT_CREATE_SESSION`,
-    `_SPAWN_NONCE`, `_TUI_CLI_PID`, `_TAB_TITLE`) are stripped or the child
-    acts as its host's twin; the handshake declares the EDITOR's own
+    `_REMOTE_PIN_CWD`, `_SPAWN_NONCE`) are stripped or the child acts as its
+    host's twin; the handshake declares the EDITOR's own
     `clientCapabilities`, so the relay asks the host for files, terminals and
     notices as it would an editor.
   - **A thread leaves ZCode only while KNOWN empty**: a `session/new` answer
@@ -2347,11 +2811,8 @@ true})`). That path answers `unknown` for an untouched lazy placeholder,
   - The list merge widens the FIRST page only (3 s budget per engine, a 10
     min start cooldown a list respects and a command bypasses); a failed start
     also takes that engine out of every fresh thread's menu. Commands are
-    offered on V1 non-martty connections only, and a typed command on martty
-    is answered AND settled with `$/zcode/turnState` + `_zcode/turnState`
-    `running:false` — without it martty stays in `RunState::Running`
-    (tests/engine-router.test.ts: a fake ZCode engine over `duplex()` and
-    fake relay processes through `spawnRelay`).
+    offered on V1 connections only (tests/engine-router.test.ts: a fake ZCode
+    engine over `duplex()` and fake relay processes through `spawnRelay`).
 - **A supported engine is BUILT IN — `custom:<id>` is the owner's own
   extension point, never the way an engine ships (owner, 2026-12-06)**: dsh
   (DeepSeek Harness) rides the relay as the built-in `dsh` kind (`DSH_KIND`,
@@ -2436,12 +2897,82 @@ true})`). That path answers `unknown` for an untouched lazy placeholder,
     consults the LIVE child first (`heldSession`), and the adapter must never
     create that file itself.
   - **`session/load` replays the active branch of `get_entries`**
-    (`branchMessages`, to the requesting connection only): `get_messages` is
+    (`branchEntries`, to the requesting connection only): `get_messages` is
     pi's working context, truncated at the last compaction. **`session/fork`
-    is pi's `clone`**: `fork` defaults to position "before" and needs a USER
-    entry, so it refused every finished conversation and dropped a pending
-    one. `set_thinking_level` is clamped by pi — the reported level is read
+    is pi's `clone`, or pi's `fork` at a cursor** (below): `fork` cuts BEFORE
+    a user entry — the wire RPC takes an `entryId` alone and no `position`
+    (only `clone` forks "at", at the leaf) — so a cursor-less fork refused
+    every finished conversation and dropped a pending one.
+    `set_thinking_level` is clamped by pi — the reported level is read
     back (`refreshSelection`), never the one asked for.
+  - **The relay reads the same session files for the history it never asks
+    pi to replay** (`src/engines/pi/history.ts`, wired by `relayHistory` in
+    src/relay/run.ts; 2026-12-13, pi 1.9.0 read): a tail attach runs no
+    upstream `session/load` over a prompt that is streaming (the relay's
+    replay Gotcha), and pi had no store for the slice — so the phone App
+    re-entering a running conversation got the "History not replayed" notice
+    over an empty view, and its history only once the turn had ended.
+    `PiHistory` reads the session's `.jsonl` synchronously in the relay
+    process and builds the frames with the adapter's own `branchEntries` /
+    `replayMessages`: equal to what `replayTo` sends, cursors included. Every
+    product client's attach on pi is therefore a store slice with the
+    reconcile metadata, and `_zcode/session/load_earlier` pages for it, as on
+    antigravity; a V1 editor's `session/load` still gets the adapter's own
+    replay. Verified against the real pi (the frames equal a fresh child's
+    own replay, idle and mid-turn) and read-only over 18 real sessions (all
+    version 3, a read ≤ 14 ms). What the reader leans on:
+    - The active branch is the path from the file's LAST entry — where pi's
+      own index leaves the leaf on a load, since nothing in the bridge
+      navigates pi's tree and a fork runs in a child of its own.
+    - Mid-turn the file holds every message that ENDED, the running turn's
+      prompt too (filed as the turn begins), and none of the reply still
+      streaming — so nothing arrives twice. pi announces a message before it
+      appends it, in one synchronous step: an attach that reads between the
+      two misses or repeats that single frame, and the next one reads whole.
+    - A file that moved under the read (size + mtime) is read again, once; a
+      line pi is still writing is left out, as pi's own loader leaves it. The
+      frames of the last read stand while the file is unchanged: every attach
+      and every older page reads the store.
+    - A version-1 file is NOT read (`unreadable`, said once per reason): pi
+      assigns the entry ids when it loads one, so until then the conversation
+      is the upstream's to replay. No file yet is `missing`, and the notice
+      stands as before.
+  - **What the CLIENT declared gates three kinds — and behind a relay the
+    declarer is the RELAY, not the product client** (2026-12-09;
+    `holdersDeclare`, agent.ts; the relay declares all three, see the relay
+    Gotcha above). A connection that declared nothing loses nothing it had:
+    - _Fork cursors (`session.cursors`)_: every user row is reported under an
+      id — on a replay the pi entry id, live the `_meta.zcode.messageId` the
+      prompt carried (the relay's own row id; no id, no cursor) — and a
+      `cursor_update {cursorId: "after:<pi entry id>"}` follows it. The entry
+      id is read by `get_entries` AT the user `message_end`: pi persists the
+      entry in the same synchronous segment that emits the event, so the
+      branch is complete at the answer. `after:<id>` is pi
+      `fork {entryId: <the NEXT user entry>}` — the conversation through that
+      row's answer, since the wire `fork` has that one position — the last
+      row is `clone`, and an id naming no user entry of the active branch
+      answers -32602. Do not fork at the row's own entry: that drops the row
+      the user pointed at.
+    - _Dialog forms (`elicitation.form`)_: `select` is one `oneOf` field;
+      `input` / `editor` are the ZCode engine's skip-sentinel field plus its
+      `q_0_other` free text — the only shape the product clients render (a
+      plain string field is declined unseen). pi's `timeout` (ms) and
+      `session/cancel` abort the ask. **A form every holder REFUSED
+      (`FormRefused`) is NOT a cancel**: the relay declares the form for its
+      V2 holders, and with only editors attached it answers -32601 — the
+      dialog then takes the undeclared path (`select` as a permission ask,
+      `input` / `editor` cancelled with a notice). An `editor`'s `prefill` is
+      read-only in the field's description; no client has a field a form can
+      prefill.
+    - _Compaction rows (`session.compaction`)_: one id per compaction —
+      `in_progress` at `compaction_start`, then `completed` with pi's
+      summary, `failed` with pi's message, or `cancelled` — and the
+      `usage_update` with the smaller context after it; pi's own mid-turn
+      compaction the same way. In rows the "tokens A → ~B" notice is not
+      sent: the row has no field for it. A connection that cannot take the
+      row gets a line of text instead — the adapter's notice when it is
+      attached directly, the relay's wording (`compactionNotice`, no counts)
+      behind one.
   - **The command list travels as `available_commands_update`, timed AFTER
     the response** (50/300/1000 ms, `scheduleCommands`): pi sends no
     commands-changed event on its RPC stream (1.8.0 docs), the list is read

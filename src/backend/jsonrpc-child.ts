@@ -22,6 +22,7 @@ import { isWindows, killTree } from "../platform/win32.js";
 import { createInterface } from "node:readline";
 import process from "node:process";
 
+import { inlineScriptLaunch } from "../runtime.js";
 import { log, warn } from "../utils.js";
 import type {
   BackendAdapter,
@@ -34,7 +35,8 @@ import type { ZcodeEvent, ZcodeInbound, ZcodeResponse } from "./types.js";
 /** Pending request resolver. Stored under the request id. */
 interface PendingRequest {
   resolve: (resp: ZcodeResponse) => void;
-  timer: ReturnType<typeof setTimeout>;
+  timer?: ReturnType<typeof setTimeout>;
+  method: string;
 }
 
 /** Ring cap for the backend's stderr (~256KB — a crash tail always fits). */
@@ -151,6 +153,7 @@ export abstract class JsonRpcChild implements BackendAdapter {
   // is delivered to every registered listener for the session.
   private readonly listeners = new Map<string, Set<EventListener>>();
   private readerDead = false;
+  private writerError: string | undefined;
   /** The first reason the reader died (spawn failure, closed pipe…). */
   private deadReason: string | null = null;
   /** Why the reader died, for a subclass that reports it to its own callers. */
@@ -194,7 +197,11 @@ export abstract class JsonRpcChild implements BackendAdapter {
       // warn()) — never stdout, which is the ACP JSON-RPC stream.
       stdio: ["pipe", "pipe", "pipe"],
       env: opts.env,
-      detached: true, // own process group → kill(-pid) reaps the whole tree
+      // POSIX: own process group → kill(-pid) reaps the whole tree. Windows has no
+      // process groups (close() and the watchdog use taskkill /T), and detached
+      // there means "no console" — every console child the backend starts would
+      // then pop a new visible console window. Inherit our (hidden) console instead.
+      detached: process.platform !== "win32",
       windowsHide: process.platform === "win32", // headless GUI-bridge child: suppress the console flash
     });
     // Spawn failures (ENOENT when the CLI can't be resolved) arrive here
@@ -212,9 +219,7 @@ export abstract class JsonRpcChild implements BackendAdapter {
     // 'error' events, NOT thrown synchronously — without a listener the process
     // crashes with an unhandled 'error' event. Catch them here and mark the
     // reader dead so the rest of the bridge stops talking to a gone backend.
-    this.proc.stdin?.on("error", (err) => {
-      this.markReaderDead(`stdin error: ${err.message}`);
-    });
+    this.proc.stdin?.on("error", (err) => this.markWriterDead(`stdin error: ${err.message}`));
     // Backend stderr: drain continuously into the bounded ring (never block
     // the child on a full pipe) and dump the tail once at exit.
     this.proc.stderr?.on("data", (chunk: Buffer) => {
@@ -304,12 +309,15 @@ export abstract class JsonRpcChild implements BackendAdapter {
       setInterval(tick, 2000);
       tick();
     `;
-    const env = sanitize ? { ...process.env } : undefined;
-    if (env) {
+    // A compiled executable is not an interpreter: it takes an inline script
+    // only when told to act as Bun, and the launch then carries its own env.
+    const launch = inlineScriptLaunch(["-e", script]);
+    const env = launch.env ?? (sanitize ? { ...process.env } : undefined);
+    if (sanitize && env) {
       delete env.NODE_OPTIONS;
       delete env.NODE_PATH;
     }
-    this.watchdog = spawn(process.execPath, ["-e", script], {
+    this.watchdog = spawn(launch.command, launch.args, {
       stdio: "ignore",
       detached: true, // own process group, not part of the backend group
       env,
@@ -356,10 +364,21 @@ export abstract class JsonRpcChild implements BackendAdapter {
       // the method lets our pending response win the race
       // (`responseMayCarryMethod`); every other such frame is a
       // server→client request — hook first, then queue.
+      const waiting = typeof id === "number" ? this.pending.get(id) : undefined;
+      const strict = waiting !== undefined && waiting.timer === undefined;
       if (
-        "result" in msg ||
-        "error" in msg ||
-        (this.responseMayCarryMethod && typeof id === "number" && this.pending.has(id))
+        strict &&
+        method !== waiting.method &&
+        !Object.hasOwn(msg, "params") &&
+        ("result" in msg || "error" in msg)
+      )
+        return;
+      if (
+        strict
+          ? method === waiting.method && !Object.hasOwn(msg, "params")
+          : "result" in msg ||
+            "error" in msg ||
+            (this.responseMayCarryMethod && waiting !== undefined)
       ) {
         this.resolvePending(id as number, msg as unknown as ZcodeResponse);
       } else {
@@ -402,9 +421,41 @@ export abstract class JsonRpcChild implements BackendAdapter {
   private resolvePending(id: number, resp: ZcodeResponse): void {
     const p = this.pending.get(id);
     if (!p) return;
+    if (p.timer === undefined) {
+      const result = Object.hasOwn(resp, "result");
+      const error = Object.hasOwn(resp, "error");
+      if (
+        Object.hasOwn(resp, "params") ||
+        result === error ||
+        (error && typeof resp.error?.message !== "string")
+      )
+        return;
+    }
     clearTimeout(p.timer);
     this.pending.delete(id);
     p.resolve(resp);
+    if (this.writerError && !this.pending.size) this.markReaderDead(this.writerError);
+  }
+
+  private hasWireWaiter(): boolean {
+    for (const p of this.pending.values()) if (p.timer === undefined) return true;
+    return false;
+  }
+
+  private markWriterDead(reason: string): void {
+    if (!this.hasWireWaiter()) {
+      this.markReaderDead(reason);
+      return;
+    }
+    // A previously sent destructive request can reply on stdout even when
+    // later writes fail. Stop new requests but keep its strict wire waiter.
+    this.writerError = reason;
+    for (const [id, p] of this.pending) {
+      if (p.timer === undefined) continue;
+      clearTimeout(p.timer);
+      this.pending.delete(id);
+      p.resolve({ id: 0, error: { message: `${this.name} backend reader exited (backend dead)` } });
+    }
   }
 
   protected markReaderDead(reason: string): void {
@@ -417,6 +468,7 @@ export abstract class JsonRpcChild implements BackendAdapter {
       p.resolve({
         id: 0,
         error: { message: `${this.name} backend reader exited (backend dead)` },
+        ...(p.timer === undefined && { transportError: "disconnected" }),
       });
     }
     this.pending.clear();
@@ -532,16 +584,28 @@ export abstract class JsonRpcChild implements BackendAdapter {
     params?: Record<string, unknown>,
     timeoutMs = 30000,
   ): Promise<ZcodeResponse> {
-    if (this.readerDead) {
-      return { id, error: { message: `${this.name} backend reader exited (backend dead)` } };
+    if (this.readerDead || this.writerError) {
+      return {
+        id,
+        ...(timeoutMs === Infinity && { transportError: "disconnected" }),
+        error: {
+          message: this.writerError ?? `${this.name} backend reader exited (backend dead)`,
+        },
+      };
     }
     const promise = new Promise<ZcodeResponse>((resolve) => {
-      const timer = setTimeout(() => {
-        if (this.pending.delete(id)) {
-          resolve({ id, error: { message: "timeout" }, transportError: "timeout" });
-        }
-      }, timeoutMs);
-      this.pending.set(id, { resolve, timer });
+      // A destructive caller may time out its own wait while still needing
+      // the definitive wire reply. A local deadline cannot cancel the RPC.
+      const timer =
+        timeoutMs === Infinity
+          ? undefined
+          : setTimeout(() => {
+              if (this.pending.delete(id)) {
+                resolve({ id, error: { message: "timeout" }, transportError: "timeout" });
+                if (this.writerError && !this.pending.size) this.markReaderDead(this.writerError);
+              }
+            }, timeoutMs);
+      this.pending.set(id, { resolve, timer, method });
     });
     try {
       // Fast-fail a closed pipe BEFORE the pending wait: writeFrame only
@@ -562,9 +626,10 @@ export abstract class JsonRpcChild implements BackendAdapter {
     } catch (e) {
       clearTimeout(this.pending.get(id)?.timer);
       this.pending.delete(id);
-      this.markReaderDead(`stdin write failed: ${String(e)}`);
+      this.markWriterDead(`stdin write failed: ${String(e)}`);
       return {
         id,
+        ...(timeoutMs === Infinity && { transportError: "disconnected" }),
         error: {
           message: `${this.name} backend pipe broken: ${e instanceof Error ? e.message : String(e)}`,
         },

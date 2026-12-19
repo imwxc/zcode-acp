@@ -17,8 +17,10 @@
  */
 
 import { enqueueSessionSend } from "../handlers/io.js";
+import { notifyClient } from "../remote/broadcast.js";
 import type { ClientHandle } from "../remote/client-handle.js";
 import type { ZcodeAcpServer } from "../server.js";
+import { turnRate } from "../turn-rate.js";
 import { warn } from "../utils.js";
 import type { WireUpdate } from "./project.js";
 
@@ -56,6 +58,11 @@ export interface SessionState {
   /** Wall / LLM-only clock of the last completed turn (`_meta.zcode`). */
   turnMs?: number;
   llmMs?: number;
+  /**
+   * The live rate of the turn under way — an estimate, on a non-idle snapshot's
+   * `_meta.zcode.tps`; the idle snapshot carries the figure the turn ended with.
+   */
+  liveTps?: number;
   /** Upstream's retry ladder while a model request is being retried (`_meta.zcode.retry`). */
   retry?: Record<string, unknown>;
 }
@@ -99,8 +106,20 @@ export class V2StateStore {
     this.states.delete(zcodeSid);
   }
 
+  /**
+   * Forget the live rate of the turn that ended. A session the store never
+   * saw stays unseen: this runs on every END transition, V1 turns included.
+   */
+  dropLiveTps(server: ZcodeAcpServer, acpSid: string): void {
+    const state = this.states.get(this.keyOf(server, acpSid));
+    if (state) delete state.liveTps;
+  }
+
   /** V2 handles attached to any alias of `acpSid`, each with the alias it knows. */
-  holders(server: ZcodeAcpServer, acpSid: string): Array<{ handle: ClientHandle; sessionId: string }> {
+  holders(
+    server: ZcodeAcpServer,
+    acpSid: string,
+  ): Array<{ handle: ClientHandle; sessionId: string }> {
     const aliases = new Set(server.sessionAliases(acpSid));
     const out: Array<{ handle: ClientHandle; sessionId: string }> = [];
     for (const handle of server.clients.v2Handles?.() ?? []) {
@@ -128,8 +147,12 @@ export class V2StateStore {
       if (turn.face === "v2" && turn.holding) continue;
       return true;
     }
+    // A declined sandbox ask hands off to a same-backend continuation between
+    // the two rounds' registrations: that gap is one running turn, not idle.
     return (
-      server.foreignActiveTurns.has(zcodeSid) || server.autoCompactInFlight.has(zcodeSid)
+      server.foreignActiveTurns.has(zcodeSid) ||
+      server.autoCompactInFlight.has(zcodeSid) ||
+      server.sandboxHandoffs.has(zcodeSid)
     );
   }
 
@@ -147,8 +170,13 @@ export class V2StateStore {
     if (phase === "idle") {
       if (typeof state.turnMs === "number") meta.turnMs = state.turnMs;
       if (typeof state.llmMs === "number") meta.llmMs = state.llmMs;
-    } else if (state.retry) {
-      meta.retry = state.retry;
+      const tps = state.usage
+        ? turnRate(state.usage.outputTokens, state.llmMs, state.turnMs)
+        : undefined;
+      if (tps !== undefined) meta.tps = tps;
+    } else {
+      if (typeof state.liveTps === "number") meta.tps = state.liveTps;
+      if (state.retry) meta.retry = state.retry;
     }
     const stop = phase === "idle" ? state.stop : null;
     return {
@@ -181,9 +209,7 @@ export async function emitV2(
   if (targets.length === 0) return;
   const results = await Promise.allSettled(
     targets.map(({ handle, sessionId }) =>
-      enqueueSessionSend(sessionId, () =>
-        handle.notify("session/update", { sessionId, update }),
-      ),
+      enqueueSessionSend(sessionId, () => handle.notify("session/update", { sessionId, update })),
     ),
   );
   for (const r of results) {
@@ -195,6 +221,18 @@ export async function emitV2(
       );
     }
   }
+}
+
+/** Send a V2 update only to its requester, in the session's send order. */
+export function emitV2To(
+  handle: ClientHandle,
+  sessionId: string,
+  update: WireUpdate,
+  isCurrent: () => boolean = () => true,
+): Promise<void> {
+  return enqueueSessionSend(sessionId, async () => {
+    if (isCurrent()) await notifyClient(handle, "session/update", { sessionId, update });
+  });
 }
 
 /**
@@ -212,9 +250,7 @@ export async function emitV2Child(
   if (targets.length === 0) return;
   const results = await Promise.allSettled(
     targets.map(({ handle }) =>
-      enqueueSessionSend(sessionId, () =>
-        handle.notify("session/update", { sessionId, update }),
-      ),
+      enqueueSessionSend(sessionId, () => handle.notify("session/update", { sessionId, update })),
     ),
   );
   for (const r of results) {
@@ -306,50 +342,65 @@ export function noteV2TurnClocks(
   else delete state.llmMs;
 }
 
+/**
+ * The live rate of the turn under way, for the running snapshots until the
+ * turn ends — the turn loop republishes it every few seconds (ADR-0037,
+ * 2026-12-11 amendment). The END transition drops it with the turn (see
+ * `emitSessionTurnState`): a later busy window never opens on this one's.
+ */
+export function noteV2LiveTurnRate(server: ZcodeAcpServer, acpSid: string, tps: number): void {
+  if (!server.v2) return;
+  server.v2.get(server, acpSid).liveTps = tps;
+}
+
 // ---------- loading progress (ADR-0039 B4) ----------
 
-/** Backend sessions with a resume in flight (the next startup frames are theirs). */
-const resuming = new Set<string>();
+/** Track each state-only resume independently, before the backend id is known. */
+const resuming = new WeakMap<ZcodeAcpServer, Set<{ handle: ClientHandle; sessionId: string }>>();
 
-export function markV2Resuming(zcodeSid: string, on: boolean): void {
-  if (on) resuming.add(zcodeSid);
-  else resuming.delete(zcodeSid);
+export function markV2Resuming(
+  server: ZcodeAcpServer,
+  handle: ClientHandle,
+  sessionId: string,
+): () => void {
+  let targets = resuming.get(server);
+  if (!targets) resuming.set(server, (targets = new Set()));
+  const target = { handle, sessionId };
+  targets.add(target);
+  return () => {
+    targets.delete(target);
+  };
 }
 
 /**
- * Forward the backend's startup progress to every V2 holder of a session
- * that is waiting on this backend (its resume is in flight). A cold backend
- * boots inside the first resume: the frames are the only sign of life the
- * client gets for the first seconds.
+ * Only a requester waiting on a state-only resume sees backend startup.
+ * Replaying clients get history, not progress, before replay_complete.
  */
 export async function noteStartupProgress(
   server: ZcodeAcpServer,
   method: string,
   params: Record<string, unknown>,
 ): Promise<void> {
-  if (resuming.size === 0 || !server.v2) return;
-  const targets = [...resuming]
-    .map((sid) => server.resolveAcpSid(sid))
-    .filter((sid): sid is string => !!sid && server.v2.held(server, sid));
-  if (targets.length === 0) return;
-  for (const acpSid of targets) {
-    if (method === "startup/pluginsDegraded") {
-      await emitV2(server, acpSid, {
-        sessionUpdate: "notice",
-        severity: "warning",
-        title: "Plugins degraded",
-        _meta: { zcode: { startup: params } },
-      });
-      continue;
-    }
+  const targets = resuming.get(server);
+  if (!targets?.size) return;
+  let update: WireUpdate;
+  if (method === "startup/pluginsDegraded") {
+    update = {
+      sessionUpdate: "notice",
+      severity: "warning",
+      title: "Plugins degraded",
+      _meta: { zcode: { startup: params } },
+    };
+  } else {
     const loading =
       method === "startup/storageState"
         ? { stage: "storage", phase: params["phase"], elapsedMs: params["elapsedMs"] }
         : { stage: "plugins", ...params };
-    await emitV2(server, acpSid, {
-      sessionUpdate: "state_update",
-      state: "_zcode_loading",
-      loading,
-    });
+    update = { sessionUpdate: "state_update", state: "_zcode_loading", loading };
   }
+  await Promise.all(
+    [...targets].map((target) =>
+      emitV2To(target.handle, target.sessionId, update, () => targets.has(target)),
+    ),
+  );
 }

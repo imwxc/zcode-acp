@@ -117,6 +117,8 @@ export interface Messages {
   sandboxContinuationPrompt: (paths: string[]) => string;
   /** The chained continuation round itself failed (backend warm-up window). */
   sandboxContinuationFailed: (err: string) => string;
+  /** Same, for a continuation after a DECLINED ask (nothing was granted). */
+  sandboxDeniedContinuationFailed: (err: string) => string;
   sandboxRestartHint: (path: string) => string;
   sandboxResumedStatus: string;
   /** EPERM seen in tool output but no path could be extracted. */
@@ -155,8 +157,6 @@ export interface Messages {
   planApproveOption: string;
   planRejectOption: string;
   planPopupTitle: string;
-  /** ExitPlanMode elicitation form (form-capable clients): field label. */
-  planFieldTitle: string;
   /** AskUserQuestion: skip choices in both popup and elicitation forms. */
   askSkipOption: string;
   askSkipQuestionTitle: string;
@@ -175,8 +175,6 @@ export interface Messages {
   slashCompactedWithUsage: (used: string, post: string) => string;
   /** The compaction ran but the occupancy did not drop. */
   slashCompactNotShrunk: (used: string) => string;
-  /** Ack for the boot-resume banner handshake (auto-submitted trigger). */
-  bootResumeAck: string;
   slashCompactTimeout: string;
   slashCompactFailed: string;
   slashCompactAlreadyRunning: string;
@@ -284,6 +282,12 @@ export interface Messages {
   /** Goal-loop wait note: a compaction holds the lock, the round resumes by
    * itself once it settles (no user action needed). */
   autoCompactGoalWait: string;
+  /** A relay engine's compaction lifecycle (`compaction_update`), said as text
+   *  to a V1 client that cannot take the row. */
+  compactionStarted: string;
+  compactionDone: string;
+  compactionCancelled: string;
+  compactionFailed: (err: string) => string;
   /** Pre-popup tool_call titles for interactive requests. */
   popupTitleExitPlan: string;
   popupTitleToolPermission: (tool: string) => string;
@@ -338,6 +342,8 @@ const zh: Messages = {
   sandboxContinuationPrompt: (ps) => `[沙箱已放行 ${ps.join("、")},请继续刚才的任务。]`,
   sandboxContinuationFailed: (err) =>
     `[沙箱已放行,但自动续接失败:${err}。请重新发送一条消息(例如"继续刚才的任务")以恢复工作。]`,
+  sandboxDeniedContinuationFailed: (err) =>
+    `[已拒绝沙箱放行,但自动续接失败:${err}。请重新发送一条消息(例如"继续刚才的任务")以继续。]`,
   sandboxRestartHint: (p) =>
     `[沙箱已放行 ${p},数秒内将合并重启后端以应用新权限;若重启后任务未自动继续,请重新发送一条消息(例如"继续刚才的任务")。]`,
   sandboxResumedStatus: "[沙箱后端已重启,会话已恢复,自动继续刚才的任务…]",
@@ -365,7 +371,6 @@ const zh: Messages = {
   planApproveOption: "同意——退出计划模式",
   planRejectOption: "拒绝——继续规划",
   planPopupTitle: "退出计划模式",
-  planFieldTitle: "请审阅计划，然后选择操作",
   askSkipOption: "跳过",
   askSkipQuestionTitle: "跳过此问题",
   askIncludeOption: (lb) => `包含：${lb}`,
@@ -376,7 +381,6 @@ const zh: Messages = {
   slashCompactedWithUsage: (used, post) => `✓ 已压缩对话上下文 ${used} → ${post}`,
   slashCompactNotShrunk: (used) =>
     `⚠ 上下文没有变小（${used}）——可压缩的内容太少，或摘要本身就这么大`,
-  bootResumeAck: "⟲ 已恢复会话 · 历史已回放",
   slashCompactTimeout: "⚠ 压缩超时（300s），后端可能仍在处理——稍等片刻再发送",
   slashCompactFailed: "⚠ 压缩失败：后端未完成上下文压缩（详见日志）",
   slashCompactAlreadyRunning: "⏳ 已有压缩正在进行——已等待其完成",
@@ -468,6 +472,10 @@ const zh: Messages = {
   autoCompactBusy: "🔄 压缩进行中，这条消息未发送；压缩完成后请重新发送。",
   autoCompactHeld: "🔄 会话仍在处理当前工作，这条消息已排队，完成后会自动发送。",
   autoCompactGoalWait: "⏳ 压缩进行中，auto 任务将在压缩结束后自动继续…",
+  compactionStarted: "🔄 正在压缩上下文…",
+  compactionDone: "✓ 上下文已压缩",
+  compactionCancelled: "⚠ 压缩已取消",
+  compactionFailed: (err) => `⚠ 压缩失败：${err}`,
   popupTitleExitPlan: "可以开始编码了吗？",
   popupTitleToolPermission: (tool) => `工具权限 (${tool})`,
   popupTitleInteraction: "交互",
@@ -519,6 +527,8 @@ const en: Messages = {
     `[Sandbox granted ${ps.join(", ")}; please continue the previous task.]`,
   sandboxContinuationFailed: (err) =>
     `[Sandbox granted, but the automatic continuation failed: ${err}. Resend a message (e.g. "continue the previous task") to resume the work.]`,
+  sandboxDeniedContinuationFailed: (err) =>
+    `[Sandbox grant declined, but the automatic continuation failed: ${err}. Resend a message (e.g. "continue the previous task") to carry on.]`,
   sandboxRestartHint: (p) =>
     `[Sandbox granted ${p}; the backend restarts in a few seconds to apply it (approvals meanwhile join the same restart). If the task does not auto-continue after the restart, resend a message (e.g. "continue the previous task").]`,
   sandboxResumedStatus: "[Sandbox backend restarted, session restored; continuing the task…]",
@@ -551,7 +561,6 @@ const en: Messages = {
   planApproveOption: "Approve — exit plan mode",
   planRejectOption: "Reject — keep planning",
   planPopupTitle: "Exit plan mode",
-  planFieldTitle: "Review the plan, then choose an action",
   askSkipOption: "Skip",
   askSkipQuestionTitle: "Skip this question",
   askIncludeOption: (lb) => `Include: ${lb}`,
@@ -562,7 +571,6 @@ const en: Messages = {
   slashCompactedWithUsage: (used, post) => `✓ compacted conversation context ${used} → ${post}`,
   slashCompactNotShrunk: (used) =>
     `⚠ context did not shrink (${used}) — too little to compact, or the summary is as large`,
-  bootResumeAck: "⟲ session resumed — history replayed",
   slashCompactTimeout:
     "⚠ compact timed out (300s), backend may still be processing — wait a bit before sending",
   slashCompactFailed: "⚠ compaction failed: the backend did not compress the context (see logs)",
@@ -662,6 +670,10 @@ const en: Messages = {
     "🔄 the session is still finishing its current work — this message is queued and will be sent automatically once it finishes.",
   autoCompactGoalWait:
     "⏳ compaction in progress — the auto run continues automatically once it finishes…",
+  compactionStarted: "🔄 compacting context…",
+  compactionDone: "✓ context compacted",
+  compactionCancelled: "⚠ compaction cancelled",
+  compactionFailed: (err) => `⚠ compaction failed: ${err}`,
   popupTitleExitPlan: "Ready to code?",
   popupTitleToolPermission: (tool) => `tool permission (${tool})`,
   popupTitleInteraction: "interaction",

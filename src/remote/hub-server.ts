@@ -27,16 +27,7 @@
 
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
-import {
-  chmodSync,
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  realpathSync,
-  statSync,
-  unlinkSync,
-  writeFileSync,
-} from "node:fs";
+import { realpathSync, statSync } from "node:fs";
 import type { Dirent } from "node:fs";
 import { readdir, readFile, stat } from "node:fs/promises";
 import {
@@ -47,22 +38,20 @@ import {
   type Server,
   type ServerResponse,
 } from "node:http";
-import { EventEmitter } from "node:events";
 import net from "node:net";
 import path from "node:path";
 import process from "node:process";
-import { homedir, tmpdir } from "node:os";
+import { homedir } from "node:os";
 import type { Duplex } from "node:stream";
 import { fileURLToPath } from "node:url";
 
 import { WebSocket, WebSocketServer, type RawData } from "ws";
 
-import { resolveRuntime, runtimeSpawnParts } from "../runtime.js";
-import { sessionTabTitle } from "../terminal-title.js";
+import { packageLaunch } from "../runtime.js";
+import { packageFile } from "../standalone.js";
 import { AGENT_INFO, compareVersions, log, warn } from "../utils.js";
 import { recordClosedSessionIds } from "../closed-sessions.js";
-import { expandHomePath, hardDeleteArmed, type TerminalPrefs } from "../config/user-config.js";
-import { tuiStatsSegments } from "../config/settings.js";
+import { expandHomePath, hardDeleteArmed } from "../config/user-config.js";
 import {
   BACKEND_ENV,
   isKnownEngineKind,
@@ -71,14 +60,13 @@ import {
   ZCODE_KIND,
 } from "../engines/registry.js";
 import { ENGINE_HANDSHAKE_TIMEOUT_MS } from "../engines/probe.js";
+import { resolveMaterializedSessionIds } from "../lazy-sessions.js";
+import { UPSTREAM_CALL_TIMEOUT_MS } from "../relay/upstream.js";
 import { readCodeFingerprint } from "./code-fingerprint.js";
-import {
-  remoteEnabledLive,
-  remoteExecEnabledLive,
-  remoteProjectRoots,
-  remoteTerminalPrefs,
-} from "./config.js";
-import { takeHubHandoff, writeHubHandoff } from "./hub-handoff.js";
+import { remoteEnabledLive, remoteExecEnabledLive, remoteProjectRoots } from "./config.js";
+import { queuedPurgeCapability, takeHubHandoff, writeHubHandoff } from "./hub-handoff.js";
+import { HubPurge } from "./hub-purge.js";
+import { isPurgeSessionId, purgeQueue } from "./purge-queue.js";
 import {
   createTerminalRelay,
   PING_INTERVAL_MS as TERMINAL_PING_INTERVAL_MS,
@@ -86,7 +74,6 @@ import {
 } from "./terminal-relay.js";
 import { envWithLoginShell } from "./login-shell-env.js";
 import { accountUsageStats, type UsageStatsResult } from "../handlers/account.js";
-import { BOOT_RESUME_TRIGGER } from "../handlers/session.js";
 import {
   createSettingsHandler,
   isWorkflowSettingsPath,
@@ -104,10 +91,11 @@ import { queryQuota } from "../quota/index.js";
 import { queryOcUsage } from "../quota/ollama-cloud/index.js";
 import { queryGoUsage } from "../quota/opencode-go/index.js";
 import {
+  deleteTaskRows,
   isTaskDeleted,
   listKnownWorkspaces,
+  maintenanceTaskRows,
   softDeleteWorkspaceTasks,
-  workspaceTaskIds,
 } from "../tasks-index.js";
 import { buildWorkflowOverview } from "./workflow-overview.js";
 import { collectSystemStats } from "./system-stats.js";
@@ -137,21 +125,10 @@ export interface HubOptions {
   /** WebSocket keepalive ping interval (default 30s; tunnels drop idle links). */
   pingIntervalMs?: number;
   /**
-   * How long a visible-terminal incubation (session-create/-resume) waits for
-   * the spawned bridge's registration (default TUI_REGISTER_TIMEOUT_MS; tests
-   * shrink it).
-   */
-  tuiRegisterTimeoutMs?: number;
-  /**
    * How long a relay incubation (a non-ZCode engine) waits for its bridge's
    * registration (default RELAY_REGISTER_TIMEOUT_MS; tests shrink it).
    */
   relayRegisterTimeoutMs?: number;
-  /**
-   * How long after its last stamped HTTP call the desktop client still counts
-   * as present (default DESKTOP_PRESENCE_TTL_MS; tests shrink it).
-   */
-  desktopPresenceTtlMs?: number;
   /**
    * Fires when the hub decided it should restart onto newer on-disk code
    * (a newer bridge registered, or POST /api/upgrade found the dist newer).
@@ -200,35 +177,19 @@ export interface HubOptions {
   /**
    * Override how the remote session-create / session-resume endpoints spawn
    * a bridge (tests inject a fake). Default: this node + this package's
-   * dist/cli.js — an interactive TUI in a visible terminal for
-   * session-create and session-resume ("tui"; resume carries the requested
-   * session in ZCODE_ACP_RESUME_SESSION), a detached headless serve bridge
-   * for background queries ("serve"). A "tui" attempt returns null when the
-   * launch fails; the caller then walks down the terminal preference list
-   * (terminalLaunches) and only spawns "serve" once every entry failed.
+   * dist/cli.js — a detached headless serve bridge (`serve`), optionally
+   * carrying the engine (`--backend <kind>`).
    */
   spawnServe?: (opts: {
     cwd: string;
     env: NodeJS.ProcessEnv;
-    /** "tui" = visible terminal (session-create/-resume); "serve" = detached headless. */
-    kind: "tui" | "serve";
-    /** The resolved launch for a "tui" attempt (one list entry). */
-    launch?: TerminalLaunch;
     /**
      * The engine the bridge serves (ADR-0040). Absent for the ZCode engine —
-     * its spawn line is unchanged — and present on every "serve" spawn of
-     * another engine, which is launched as `serve --backend <kind>`. A "tui"
-     * spawn never carries one: the terminal surface is the ZCode engine's.
+     * its spawn line is unchanged — and present for another engine, which is
+     * launched as `serve --backend <kind>`.
      */
     backendKind?: string;
   }) => ChildProcess | null | Promise<ChildProcess | null>;
-  /**
-   * Override the ordered terminal preference list the create/resume
-   * incubation walks (tests inject fixed entries). Default: resolved LIVE
-   * per incubation from remoteTerminalPrefs (config file > env), so editing
-   * the file takes effect without a hub restart.
-   */
-  terminalLaunches?: TerminalLaunch[];
   /**
    * How long after startup the hub ignores newer-bridge stale votes (tests
    * shrink to 0). Default STALE_VOTE_COOLDOWN_MS — the loop breaker so a
@@ -279,13 +240,6 @@ interface InstanceEntry {
    * to any nonce-less registration for them.
    */
   nonce?: string;
-  /**
-   * The incubated TUI tree this serve bridge lives in (ZCODE_ACP_TUI_CLI_PID —
-   * the .command script's $$, exec'd into the CLI; ADR-0016). Absent on
-   * headless serve bridges and editor bridges. Instance shutdown uses it to
-   * tear the whole window tree down — the bridge alone is only the leaf.
-   */
-  tuiPid?: number;
   /** First failed ?probe=1 timestamp; a bridge alive enough to re-register clears it. */
   unhealthySince?: number;
   /**
@@ -298,6 +252,22 @@ interface InstanceEntry {
    */
   version?: string;
   codeFingerprint?: string;
+  queuedPurgeVersion?: number;
+  queuedPurgeBackendGeneration?: number;
+  unsupportedQueuedPurgeGeneration?: number;
+  purgeLiveSessionIds?: string[];
+  purgeLivenessUnknown?: true;
+}
+
+function legacyPurgeLiveness(
+  backendKind: string,
+  rawIds: readonly string[] | undefined,
+  sessions: readonly SessionSummary[],
+): Pick<InstanceEntry, "purgeLiveSessionIds" | "purgeLivenessUnknown"> {
+  if (backendKind !== ZCODE_KIND || rawIds || !sessions.length) return {};
+  const ids = resolveMaterializedSessionIds(sessions.map(({ sessionId }) => sessionId));
+  // A failed alias-store read is not evidence that the legacy holders went idle.
+  return ids === null ? { purgeLivenessUnknown: true } : { purgeLiveSessionIds: ids };
 }
 
 const HEARTBEAT_TIMEOUT_MS = 30_000;
@@ -322,19 +292,6 @@ const PROBE_TIMEOUT_MS = 2_000;
  */
 const PROBE_GRACE_MS = 8_000;
 const MAX_BODY_BYTES = 1024 * 1024;
-/**
- * Desktop Presence by recent request (amendment to ADR-0016): the desktop app
- * polls GET /api/instances every 15s for its whole lifetime (DISCOVERY_REFRESH_MS
- * in the app's runtime.rs), every call stamped with DESKTOP_CLIENT_HEADER. That
- * poll is the one presence signal an IDLE desktop still emits: connection
- * presence (`desktopPairs`) ends with the last proxied ACP connection, and a
- * serve bridge self-exits once its last session closes — so a running desktop
- * app with no open tab was invisible, and the next phone-originated
- * create/resume opened a terminal window next to it. Three poll intervals of
- * slack: the app schedules each poll AFTER the previous answer lands, so a
- * slow hub stretches the gap past 15s.
- */
-const DESKTOP_PRESENCE_TTL_MS = 45_000;
 
 /** Constant-time token compare (hash both to equal length first). */
 function tokenEquals(a: string, b: string): boolean {
@@ -559,401 +516,27 @@ function parseOrigin(raw: unknown): "editor" | "serve" {
 }
 
 /**
- * The TUI-in-a-terminal incubation budget (ADR-0016): a visible terminal
- * adds a GUI round-trip (Terminal app launch, TUI boot, its bridge child)
- * ahead of the hub registration. Terminals normally register in a couple of
- * seconds; a cold GUI start still fits inside 10s.
- */
-const TUI_REGISTER_TIMEOUT_MS = 10_000;
-/**
- * Budget for fallback attempts AFTER the first terminal preference (next
- * preference, headless rescue): half the first budget. A terminal that has
- * already failed once is a fallback — making the user wait the full budget
- * again per preference turned a broken first choice into a 3×20s stall.
- */
-const TUI_RETRY_BUDGET_MS = TUI_REGISTER_TIMEOUT_MS / 2;
-/** `open -a <terminal>` must answer fast or the incubation falls back. */
-const TERMINAL_OPEN_TIMEOUT_MS = 3_000;
-/**
- * The osascript path (Ghostty AppleScript) needs more room: on a locked
- * screen with display sleep, the AppleEvent round-trip to the app can take
- * well over 3s while still succeeding — killing it there produced a spurious
- * timeout (and a duplicate tab once the app processed the event anyway).
- */
-const TERMINAL_SCRIPT_TIMEOUT_MS = 10_000;
-
-/** Single-quote for sh: ' → '\'' . */
-function shQuote(s: string): string {
-  return `'${s.replace(/'/g, "'\\''")}'`;
-}
-
-/** How the hub hands the .command script to a terminal (ADR-0016). */
-export type TerminalLaunch =
-  /** ZCODE_ACP_HUB_TERMINAL_COMMAND: a shell command; `{script}` (if present)
-   * is replaced by the quoted script path, else the path is appended. */
-  | { kind: "shell"; command: string }
-  /** `.command`-executing apps (Terminal, iTerm): `open -a <app> <script>`. */
-  | { kind: "openApp"; app: string }
-  /** Terminals driven by their own CLI: `open -na <app> --args <args> <sh>
-   * <script>` — args come first, the script program is appended. */
-  | { kind: "openAppArgs"; app: string; args: string[] }
-  /** Ghostty: `-e` trips its "Allow Ghostty to Execute" security prompt on
-   * EVERY launch (GHSA-q9fg-cpmh-c78x — upstream refuses a disable switch),
-   * so the hub drives its AppleScript dictionary instead (Ghostty ≥1.3.0):
-   * a `new tab` in the front window reuses an existing window, and
-   * `initial input` types the script into the default shell without the
-   * prompt. Only a one-time macOS Automation (TCC) grant for the hub is
-   * required. */
-  | { kind: "ghosttyScript"; app: string }
-  /** Warp: refuses `.command` files and its CLI is agent-only, but its URI
-   * scheme EXECUTES a script handed to action/new_tab's path param
-   * (app/src/uri/mod.rs → open_file; verified on 0.2026.09.02): the hub opens
-   * `<scheme>://action/new_tab?path=<script>` and Warp runs it as a new tab
-   * in its default mode. Preview uses the warppreview:// scheme. */
-  | { kind: "warpUri"; app: string; scheme: string };
-
-/**
- * Built-in launch recipes for well-known macOS terminals (ADR-0016 §5). Each
- * mechanism is the app's documented, verified way to run a command in a fresh
- * window: Terminal and iTerm execute `.command` files handed over via open;
- * WezTerm's `start --` runs an alternative program (wezterm.org/cli/start.html);
- * kitty takes the program as normal positional arguments
- * (sw.kovidgoyal.net/kitty/invocation); Alacritty supports the common `-e`
- * flag; Ghostty rides its AppleScript dictionary (see ghosttyScript above —
- * its `-e` is unusable for programmatic launches); Warp rides its new_tab
- * URI action (see warpUri above).
- * The script does its own `cd`, so no per-app cwd flags. Hyper is absent — no
- * programmatic command execution at all (vercel/hyper#3677).
- */
-const TERMINAL_APP_LAUNCHERS: Record<string, TerminalLaunch> = {
-  terminal: { kind: "openApp", app: "Terminal" },
-  apple_terminal: { kind: "openApp", app: "Terminal" },
-  iterm: { kind: "openApp", app: "iTerm" },
-  iterm2: { kind: "openApp", app: "iTerm" },
-  wezterm: { kind: "openAppArgs", app: "WezTerm", args: ["start", "--"] },
-  kitty: { kind: "openAppArgs", app: "kitty", args: [] },
-  alacritty: { kind: "openAppArgs", app: "Alacritty", args: ["-e"] },
-  ghostty: { kind: "ghosttyScript", app: "Ghostty" },
-  warp: { kind: "warpUri", app: "Warp", scheme: "warp" },
-  "warp-preview": { kind: "warpUri", app: "Warp Preview", scheme: "warppreview" },
-  warp_preview: { kind: "warpUri", app: "Warp Preview", scheme: "warppreview" },
-};
-
-/**
- * Pick how to open the TUI script. Preferences arrive pre-merged from
- * `remoteTerminalPrefs` (config file first, env fallback — see config.ts);
- * only the app-name normalization lives here. Priority: the explicit command
- * template (the universal escape hatch) → a built-in launcher by app name
- * (aliases are case- and `.app`-suffix-insensitive) → plain Terminal.app
- * (macOS has no default-terminal setting to detect). Any other unmatched
- * name passes through to `open -a` unchanged.
- */
-export function resolveTerminalLaunch(
-  env: NodeJS.ProcessEnv,
-  prefs: TerminalPrefs = remoteTerminalPrefs(env),
-): {
-  launch: TerminalLaunch;
-  warning?: string;
-} {
-  const launches = resolveTerminalLaunches(prefs);
-  return { launch: launches[0] ?? { kind: "openApp", app: "Terminal" } };
-}
-
-/**
- * The ORDERED terminal preference list (ADR-0016 amendment): the hub walks
- * it when a window fails — a launch that errors moves down the list at
- * once, a window that never registers moves down at its registration
- * timeout — and only the exhaustion of every entry falls back to headless.
- * Resolution per entry mirrors resolveTerminalLaunch: the explicit command
- * template (the universal escape hatch) replaces the whole list; otherwise
- * a built-in launcher by normalized app name, else `open -a` passthrough.
- * Disabled prefs resolve to [] (no visible-terminal attempts at all).
- */
-export function resolveTerminalLaunches(prefs: TerminalPrefs): TerminalLaunch[] {
-  if (prefs.enabled === false) return [];
-  if (prefs.command) return [{ kind: "shell", command: prefs.command }];
-  const names = prefs.terminals?.length ? prefs.terminals : prefs.app ? [prefs.app] : ["Terminal"];
-  return names.map((raw) => {
-    const name = raw
-      .toLowerCase()
-      .replace(/\.app$/, "")
-      .replace(/\s+/g, "-");
-    return TERMINAL_APP_LAUNCHERS[name] ?? { kind: "openApp", app: raw };
-  });
-}
-
-/**
- * Non-ZCODE_ACP_* env vars the incubation script re-exports into the
- * terminal's fresh shell. `DSH_TUI_AUTOPROMPT` is bridge-injected (the
- * boot-resume banner handshake); `DSH_TUI_STATS` is USER-set — martty's
- * stats-view plugin reads it at process start to filter the composer dock
- * (e.g. `DSH_TUI_STATS=tokens,context`). The terminal shell inherits
- * launchd's environment, NOT the hub's or the user's interactive shell, so
- * without this export a hub-incubated TUI window never sees the user's
- * dock config and the dock renders every segment (statsSegments() reads
- * undefined as "no filtering").
- */
-const MARTTY_PASSTHROUGH_ENV = ["DSH_TUI_AUTOPROMPT", "DSH_TUI_STATS"] as const;
-
-/**
- * The .command script body. The incubation env MUST be embedded as exports:
- * the script runs in a fresh shell spawned by the terminal app, which
- * inherits launchd's environment — NOT the hub's — so without them the TUI
- * would boot as a plain local session and never register back (the
- * incubation would stall into its timeout). Everything ZCODE_ACP_* travels,
- * plus the MARTTY_PASSTHROUGH_ENV allowlist; values are single-quoted.
- */
-export function terminalTuiScript(cwd: string, cliJs: string, env: NodeJS.ProcessEnv): string {
-  const exports = Object.keys(env)
-    .filter(
-      (k) =>
-        k.startsWith("ZCODE_ACP_") || (MARTTY_PASSTHROUGH_ENV as readonly string[]).includes(k),
-    )
-    .map((k) => `export ${k}=${shQuote(String(env[k]))}`);
-  // Prefer bun --smol for the long-lived bridge (src/runtime.ts); the tokens
-  // are quoted individually because the interpreter may carry flags.
-  const rt = resolveRuntime();
-  const execLine = [rt.command, ...rt.preArgs, cliJs].map(shQuote).join(" ");
-  return [
-    "#!/bin/sh",
-    `# Hub-incubated TUI session (ADR-0016): closing this window ends the bridge.`,
-    `cd ${shQuote(cwd)} || exit 1`,
-    ...exports,
-    // OSC 0 names the tab after the conversation — without it terminals show
-    // the running process ("node"). printf reads the \033/\007 escapes from
-    // the format string; %s keeps the value itself shell-safe. martty never
-    // sets a terminal title, so this survives until the window closes.
-    ...(env.ZCODE_ACP_TAB_TITLE !== undefined
-      ? [`printf '\\033]0;%s\\007' "$ZCODE_ACP_TAB_TITLE"`]
-      : []),
-    // $$ survives exec as the cli's pid — and as the terminal's foreground
-    // process-group leader it names the whole TUI tree (cli → martty → bridge).
-    // Remote session-close SIGTERMs this GROUP to tear the window's CLI down
-    // (see session-close-endpoint.ts); a bare pid would orphan the Rust host.
-    `export ZCODE_ACP_TUI_CLI_PID=$$`,
-    `exec ${execLine}`,
-    "",
-  ].join("\n");
-}
-
-/** Stale TUI scripts older than this are swept on the next incubation. */
-const TUI_SCRIPT_MAX_AGE_MS = 60 * 60 * 1000;
-
-/**
- * Write the throwaway .command script for a terminal TUI incubation.
- *
- * Preferred location: `<workspace>/.zcode/tmp/tui-XXXX.command`. Terminal apps
- * bind the new tab's project root to the script's PARENT directory (Warp's
- * open_file opens a session in the file's dir before executing it), so a
- * tmpdir script leaves the tab bound to a throwaway directory — the in-script
- * `cd` only moves the shell cwd and never re-binds the terminal project, which
- * blinds diff/git panels. Any failure writing there (read-only workspace,
- * permissions, …) falls back to the historical mkdtemp(tmpdir()) path.
- */
-/** Escape a string for an AppleScript double-quoted literal (\\ and "). */
-function appleScriptString(s: string): string {
-  return `"${s.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
-}
-
-/**
- * The AppleScript source that opens the TUI script as a NEW TAB in Ghostty's
- * front window (a new window only when none exists). See the ghosttyScript
- * launcher: surface configuration `initial working directory` starts the tab's
- * shell IN the project (a bare new tab inherits Ghostty's default cwd — the
- * in-script `cd` only moves the child `sh`, so the terminal itself — prompt,
- * OSC 7, later tabs' inherited cwd — would sit at `~`), and `initial input`
- * then types "/bin/sh <script>; exit" into it — prompt-free, unlike `-e`
- * ("Allow Ghostty to Execute" gate), and auto-closing: a `command` surface
- * force-enables wait-after-command ONE-WAY (libghostty embedded.zig; ghostty
- * discussion #13167), so after the CLI tree exits the tab would sit on "Press
- * any key to close" forever and windows would pile up. `; exit` mirrors
- * Ghostty's own open-a-script path (AppDelegate): the shell exits with the
- * tree and the surface then closes itself.
- */
-export function ghosttyTabAppleScript(app: string, scriptPath: string, cwd: string): string {
-  // Typed into the tab's default shell: single-quoted for the shell, then
-  // escaped for the AppleScript literal.
-  const typedInput = `/bin/sh ${shQuote(scriptPath)}; exit`;
-  return [
-    `tell application ${appleScriptString(app)}`,
-    // activate requires live GUI-session focus — while the screen is LOCKED it
-    // fails ("permission violation" -10004) and aborts the whole tell block,
-    // so the tab never opens (remote create/resume died on every locked
-    // screen). Best-effort: new tab itself needs no activation.
-    "try",
-    "activate",
-    "end try",
-    "if (count of windows) = 0 then",
-    "set tgt to new window",
-    "else",
-    "set tgt to front window",
-    "end if",
-    "set cfg to new surface configuration",
-    `set initial working directory of cfg to ${appleScriptString(cwd)}`,
-    `set initial input of cfg to ${appleScriptString(typedInput)} & linefeed`,
-    "new tab in tgt with configuration cfg",
-    "end tell",
-  ].join("\n");
-}
-
-export function writeTuiScript(workspace: string, cliJs: string, env: NodeJS.ProcessEnv): string {
-  const contents = terminalTuiScript(workspace, cliJs, env);
-  const dir = path.join(workspace, ".zcode", "tmp");
-  try {
-    mkdirSync(dir, { recursive: true });
-    // Best-effort sweep of stale scripts (>1h old): an unlinked-but-running
-    // script keeps executing on unix, and a fresh one may back a live
-    // incubation, so only clearly-stale files go.
-    const cutoff = Date.now() - TUI_SCRIPT_MAX_AGE_MS;
-    for (const entry of readdirSync(dir)) {
-      if (!entry.startsWith("tui-") || !entry.endsWith(".command")) continue;
-      const stale = path.join(dir, entry);
-      try {
-        if (statSync(stale).mtimeMs < cutoff) unlinkSync(stale);
-      } catch {
-        // best-effort — a racing removal must not abort the incubation
-      }
-    }
-    const script = path.join(dir, `tui-${randomUUID().slice(0, 8)}.command`);
-    writeFileSync(script, contents, { mode: 0o700 });
-    chmodSync(script, 0o700);
-    return script;
-  } catch (e) {
-    warn(
-      `hub: cannot place the TUI script in ${dir} (${e instanceof Error ? e.message : String(e)}) — using the system tmpdir`,
-    );
-  }
-  const fallback = path.join(mkdtempSync(path.join(tmpdir(), "zcode-acp-term-")), "tui.command");
-  writeFileSync(fallback, contents, { mode: 0o700 });
-  chmodSync(fallback, 0o700);
-  return fallback;
-}
-
-/**
- * Spawn session-create as a VISIBLE interactive TUI (ADR-0016): write a
- * throwaway .command script (`cd <project> && exec node cli.js`) and hand it
- * to ONE resolved terminal launch — the user gets a real terminal window
- * running the local CLI instead of an invisible daemon. The TUI's bridge
- * child inherits the remote ENV, so the incubation registers exactly like a
- * serve bridge; closing the window ends the bridge (its lifetime follows
- * the terminal, the ADR-0001 anchor). Returns null when the launch fails —
- * platform without GUI support or the open erroring (pre-1.3 Ghostty,
- * denied Automation permission) — and the CALLER walks down the terminal
- * preference list, falling back to the detached serve spawn only after the
- * list is exhausted.
- */
-async function spawnTerminalTui(opts: {
-  cwd: string;
-  env: NodeJS.ProcessEnv;
-  launch: TerminalLaunch;
-}): Promise<ChildProcess | null> {
-  if (process.platform !== "darwin") return null;
-  const cliJs = fileURLToPath(new URL("../cli.js", import.meta.url));
-  const script = writeTuiScript(opts.cwd, cliJs, opts.env);
-  const { launch } = opts;
-  let argv: string[];
-  if (launch.kind === "shell") {
-    const rendered = launch.command.includes("{script}")
-      ? launch.command.replace("{script}", shQuote(script))
-      : `${launch.command} ${shQuote(script)}`;
-    argv = ["/bin/sh", "-c", rendered];
-  } else if (launch.kind === "openApp") {
-    argv = ["open", "-a", launch.app, script];
-  } else if (launch.kind === "ghosttyScript") {
-    // osascript talks to the running app — a non-zero exit (pre-1.3 Ghostty,
-    // denied Automation permission) falls through to the headless bridge.
-    argv = ["osascript", "-e", ghosttyTabAppleScript(launch.app, script, opts.cwd)];
-  } else if (launch.kind === "warpUri") {
-    // new_tab = Warp's default open mode (like Cmd+T: a tab in the focused
-    // window; Warp opens a window first if none exists).
-    argv = [
-      "open",
-      "-a",
-      launch.app,
-      `${launch.scheme}://action/new_tab?path=${encodeURIComponent(script)}`,
-    ];
-  } else {
-    argv = ["open", "-na", launch.app, "--args", ...launch.args, "/bin/sh", script];
-  }
-  // Async spawn — spawnSync would freeze the hub's event loop (WS proxying,
-  // heartbeats for every live bridge) for up to the full timeout while a GUI
-  // app cold-starts.
-  const openTimeoutMs =
-    launch.kind === "ghosttyScript" ? TERMINAL_SCRIPT_TIMEOUT_MS : TERMINAL_OPEN_TIMEOUT_MS;
-  const errChunks: Buffer[] = [];
-  const opened = await new Promise<{ error?: Error; timedOut?: boolean; code?: number | null }>(
-    (resolve) => {
-      const child = spawn(argv[0]!, argv.slice(1), { stdio: ["ignore", "ignore", "pipe"] });
-      child.stderr?.on("data", (c: Buffer) => errChunks.push(c));
-      const timer = setTimeout(() => {
-        child.kill();
-        resolve({ timedOut: true });
-      }, openTimeoutMs);
-      child.once("error", (e: Error) => {
-        clearTimeout(timer);
-        resolve({ error: e });
-      });
-      child.once("exit", (code: number | null) => {
-        clearTimeout(timer);
-        resolve({ code });
-      });
-    },
-  );
-  if (opened.error || opened.timedOut || opened.code !== 0) {
-    const detail = opened.timedOut
-      ? `timed out after ${openTimeoutMs}ms`
-      : (opened.error?.message ?? Buffer.concat(errChunks).toString("utf8").trim()) ||
-        `exit ${opened.code ?? "?"}`;
-    warn(`hub: no terminal window for ${opts.cwd} (${detail}) — falling back to a headless bridge`);
-    return null;
-  }
-  log(`hub: opened a Terminal TUI for ${opts.cwd}`);
-  // `open` has already exited; incubation only needs a child that reads as
-  // alive until the bridge registers. A window that dies early surfaces as
-  // the register timeout — the terminal window itself shows the reason.
-  const fake = new EventEmitter() as ChildProcess & {
-    pid: number;
-    exitCode: number | null;
-    signalCode: string | null;
-  };
-  fake.pid = -1;
-  fake.exitCode = null;
-  fake.signalCode = null;
-  return fake as unknown as ChildProcess;
-}
-
-/**
- * Default bridge spawner for the remote session-create endpoints: a visible
- * terminal TUI for session-create (ADR-0016, macOS + not gated off), a
- * detached headless serve bridge otherwise (the ADR-0014 original — also the
- * fallback whenever the terminal window can't be opened).
- */
-/**
- * One spawn attempt. "tui" = one resolved terminal launch (returns null when
- * the launch fails — the caller walks the preference list); "serve" = the
- * detached headless bridge (the documented no-GUI fallback, ADR-0014).
+ * Default bridge spawner for the remote session-create endpoints: a detached
+ * headless serve bridge (ADR-0014), optionally carrying the engine
+ * (`--backend <kind>`) for a non-ZCode relay (ADR-0040).
  */
 async function defaultSpawnServe(opts: {
   cwd: string;
   env: NodeJS.ProcessEnv;
-  kind: "tui" | "serve";
-  launch?: TerminalLaunch;
   backendKind?: string;
 }): Promise<ChildProcess | null> {
-  if (opts.kind === "tui") {
-    if (!opts.launch) return null;
-    return spawnTerminalTui(opts as typeof opts & { launch: TerminalLaunch });
-  }
-  // dist/remote/hub-server.js → dist/cli.js (one level up). A non-ZCode engine
-  // rides the argv (ADR-0040); the default engine's spawn line is unchanged.
-  const cliJs = fileURLToPath(new URL("../cli.js", import.meta.url));
+  // The hub's own dist/cli.js (or the compiled executable built from it —
+  // packageLaunch decides). A non-ZCode engine rides the argv (ADR-0040); the
+  // default engine's spawn line is unchanged.
+  const cliJs = packageFile("dist/cli.js", fileURLToPath(new URL("../cli.js", import.meta.url)));
   const engineArgs =
     opts.backendKind && opts.backendKind !== ZCODE_KIND ? ["--backend", opts.backendKind] : [];
-  const child = spawn(...runtimeSpawnParts(cliJs, "serve", ...engineArgs), {
+  const launch = packageLaunch(cliJs, "serve", ...engineArgs);
+  const child = spawn(launch.command, launch.args, {
     cwd: opts.cwd,
     detached: true,
     stdio: ["ignore", "ignore", "pipe"],
-    env: opts.env,
+    env: { ...opts.env, ...launch.env },
   });
   child.stderr?.setEncoding("utf8");
   child.stderr?.on("data", (d: string) => {
@@ -1008,10 +591,10 @@ export function resetQuotaCacheForTest(): void {
 
 /**
  * Cached dock string for GET /api/quota/dock (ADR-0021) — the compact one-line
- * quota format consumed by the Martty TUI refresher. Shorter TTL than
- * /api/quota (15s): the dock is resident UI, freshness beats upstream load.
- * `formatted: null` (no data) is cached too, so a credentials-less machine
- * does not hammer the API on every 60s refresh.
+ * quota format consumed by remote clients and the desktop workbench. Shorter
+ * TTL than /api/quota (15s): the dock is resident UI, freshness beats upstream
+ * load. `formatted: null` (no data) is cached too, so a credentials-less
+ * machine does not hammer the API on every refresh.
  */
 const DOCK_TTL_MS = 15_000;
 let dockCache: { formatted: string | null; at: number } | null = null;
@@ -1072,38 +655,8 @@ const MAX_SESSION_LIST_BYTES = 4 * 1024 * 1024;
  * gives its own query 15s).
  */
 const SESSION_LIST_TIMEOUT_MS = 12_000;
-/** Best-effort budget for the resume tab-title lookup — the window must
- *  never wait on a slow bridge (the 12s list budget is for listings, not
- *  for cosmetics). */
-const TITLE_LOOKUP_BUDGET_MS = 2_000;
-
-/**
- * Tab-title sanitizer: the value is printf'd into the terminal as an OSC
- * payload, so control characters (an ESC inside a model-generated summary
- * would inject terminal sequences) become spaces, whitespace collapses, and
- * the length caps at what a tab can usefully show. Empty/non-string →
- * undefined (the caller falls back to the project name).
- */
-export function sanitizeTabTitle(v: unknown): string | undefined {
-  if (typeof v !== "string") return undefined;
-  const clean = v
-    .replace(/[\p{Cc}]/gu, " ")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, 80);
-  return clean.length > 0 ? clean : undefined;
-}
-
-/** Resolve with undefined after `ms` — for best-effort lookups that must not
- *  stall their caller; the losing promise settles into the void (its own
- *  rejection is the caller's `.catch`, never unhandled). */
-function withTimeout<T>(p: Promise<T>, ms: number): Promise<T | undefined> {
-  const timeout = new Promise<undefined>((resolve) => {
-    setTimeout(() => resolve(undefined), ms).unref?.();
-  });
-  return Promise.race([p, timeout]);
-}
-
+/** Relay history can consume the whole collection deadline before writing its reply. */
+const RELAY_SESSION_LIST_TIMEOUT_MS = UPSTREAM_CALL_TIMEOUT_MS + 2_000;
 /**
  * Fetch a bridge's GET /sessions payload (ADR-0015), forwarding the
  * pagination query ("?limit=..&before=.."). Resolves with the parsed JSON;
@@ -1113,6 +666,7 @@ function withTimeout<T>(p: Promise<T>, ms: number): Promise<T | undefined> {
 function fetchBridgeSessions(
   port: number,
   query = "",
+  timeoutMs = SESSION_LIST_TIMEOUT_MS,
 ): Promise<{ sessions?: unknown[]; nextCursor?: unknown }> {
   return new Promise((resolve, reject) => {
     const req = httpGet({ host: "127.0.0.1", port, path: `/sessions${query}` }, (up) => {
@@ -1147,7 +701,7 @@ function fetchBridgeSessions(
       up.on("error", () => reject(new Error("bridge session list failed")));
     });
     req.on("error", () => reject(new Error("bridge unreachable")));
-    req.setTimeout(SESSION_LIST_TIMEOUT_MS, () => {
+    req.setTimeout(timeoutMs, () => {
       req.destroy();
       reject(new Error("bridge session list timed out"));
     });
@@ -1235,7 +789,7 @@ const SESSION_PURGE_TIMEOUT_MS = 90_000;
  * body) — the caller reports that as a skip, never a failure of the whole
  * project delete. Never rejects.
  */
-function relaySessionPurge(
+export function relaySessionPurge(
   port: number,
   sid: string,
 ): Promise<{ purged: boolean; reason?: string } | null> {
@@ -1289,14 +843,103 @@ function relaySessionPurge(
 }
 
 /**
+ * How long the sweep waits for one relayed chunk. The bridge answers a
+ * session the store still lists from one indexed query, but a chunk of
+ * no-longer-listed roots may still run upstream's artifact reference scan
+ * when one of them holds artifact files (synchronous — tens of seconds per
+ * scan on a multi-GB store), so the wait is minutes, not seconds: the sweep
+ * is an explicit maintenance action, not a page load.
+ */
+const ORPHAN_INSPECT_TIMEOUT_MS = 300_000;
+
+/**
+ * Rows per relayed chunk — upstream's per-call preview cap, so one chunk is
+ * exactly one backend batch (the reference scan runs once per batch).
+ */
+const ORPHAN_RELAY_CHUNK = 100;
+
+/**
+ * Relay the maintenance sweep's read-only liveness probe to one serve
+ * bridge's loopback route. Resolves the bridge's verdict list, or null when
+ * it did not answer a decision (unreachable / bad body) — the caller reports
+ * that chunk as skipped rather than inventing verdicts. Never rejects.
+ */
+function relayOrphanInspection(
+  port: number,
+  items: Array<{ sessionId: string; workspacePath: string }>,
+): Promise<Array<{ sessionId: string; verdict: string; reason?: string }> | null> {
+  const body = Buffer.from(JSON.stringify({ items }));
+  return new Promise((resolve) => {
+    const req = httpRequest(
+      {
+        host: "127.0.0.1",
+        port,
+        path: "/sessions/orphan-archives",
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "content-length": String(body.length),
+        },
+      },
+      (up) => {
+        const chunks: Buffer[] = [];
+        up.on("data", (chunk: Buffer) => chunks.push(chunk));
+        up.on("error", () => resolve(null));
+        up.on("end", () => {
+          if (up.statusCode !== 200) {
+            resolve(null);
+            return;
+          }
+          try {
+            const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+              results?: unknown;
+            };
+            const results = parsed?.results;
+            if (!Array.isArray(results)) {
+              resolve(null);
+              return;
+            }
+            const out: Array<{ sessionId: string; verdict: string; reason?: string }> = [];
+            for (const entry of results) {
+              const sessionId = (entry as { sessionId?: unknown } | null)?.sessionId;
+              const verdict = (entry as { verdict?: unknown } | null)?.verdict;
+              if (typeof sessionId !== "string" || typeof verdict !== "string") {
+                resolve(null);
+                return;
+              }
+              const reason = (entry as { reason?: unknown } | null)?.reason;
+              out.push({
+                sessionId,
+                verdict,
+                ...(typeof reason === "string" && reason ? { reason } : {}),
+              });
+            }
+            resolve(out);
+          } catch {
+            resolve(null);
+          }
+        });
+      },
+    );
+    req.setTimeout(ORPHAN_INSPECT_TIMEOUT_MS, () => req.destroy()); // 'error' resolves null
+    req.on("error", () => resolve(null));
+    req.end(body);
+  });
+}
+
+/**
  * Where /api/upgrade looks for on-disk code: root package.json + dist/.
  */
 function defaultCodePaths(): { packageJson: string; distDir: string } {
   // dist/remote/hub-server.js → ../../package.json and dist/ (src/ in dev
-  // has no .js files, so the mtime signal simply stays silent there).
+  // has no .js files, so the mtime signal simply stays silent there). A
+  // compiled executable reads the package it was built from.
   return {
-    packageJson: fileURLToPath(new URL("../../package.json", import.meta.url)),
-    distDir: fileURLToPath(new URL("../", import.meta.url)),
+    packageJson: packageFile(
+      "package.json",
+      fileURLToPath(new URL("../../package.json", import.meta.url)),
+    ),
+    distDir: packageFile("dist", fileURLToPath(new URL("../", import.meta.url))),
   };
 }
 
@@ -1376,59 +1019,13 @@ async function diskCodeIsNewer(
 
 /**
  * clientInfo name the desktop client (the zcode-acp-remote Desktop Workbench)
- * sends at `initialize` — the Desktop Presence identity (amendment to
- * ADR-0016). The bridge-side twin of this identification is
- * `ClientRegistry.nameConnection` (broadcast.ts); the hub cannot reuse it
- * because bridges sit downstream of the hub's incubation decision.
+ * sends at `initialize`, and the value it stamps on hub HTTP calls under
+ * DESKTOP_CLIENT_HEADER. The hub's `/api/desktop-control` upgrade gate uses it
+ * to admit the native workbench client alone — a phone cannot park in the
+ * terminal-relay carrier seat (the token remains the actual gate either way).
  */
 export const DESKTOP_CLIENT_NAME = "zcode-acp-remote-desktop";
 
-/**
- * Desktop Presence wire peek (amendment to ADR-0016): the hub is a frame-level
- * proxy (ADR-0002) with no ACP layer of its own, so a hub client's identity is
- * visible only on the wire. The first client→bridge frame of an ACP connection
- * is always `initialize` (the SDK enforces it and rejects later duplicates), so
- * the connection's clientInfo name can be read straight off that frame.
- * Returns: the name ("" when the initialize carries no clientInfo — the mobile
- * App), `null` when the frame decodes and parses but is NOT an initialize
- * (none is coming — the bridge's SDK shuts such connections down), `undefined`
- * when the frame cannot be decoded or parsed (keep watching). Never throws.
- */
-export function initializeClientName(data: RawData): string | null | undefined {
-  let text: string;
-  if (typeof data === "string") text = data;
-  else if (Array.isArray(data)) text = Buffer.concat(data.map((c) => Buffer.from(c))).toString();
-  else if (data instanceof ArrayBuffer) text = Buffer.from(data).toString();
-  else if (ArrayBuffer.isView(data))
-    text = Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString();
-  else return undefined;
-  let msg: unknown;
-  try {
-    msg = JSON.parse(text);
-  } catch {
-    return undefined;
-  }
-  // ACP v2 may wrap the initialize in a single-entry JSON-RPC batch.
-  const first = Array.isArray(msg) ? msg[0] : msg;
-  if (typeof first !== "object" || first === null) return undefined;
-  const { method, params } = first as { method?: unknown; params?: unknown };
-  if (method !== "initialize") return null;
-  // ACP v2 spells it `info`; v1 `clientInfo`.
-  const p = (params ?? {}) as { clientInfo?: { name?: unknown }; info?: { name?: unknown } };
-  const name = p.info?.name ?? p.clientInfo?.name;
-  return typeof name === "string" ? name : "";
-}
-
-/**
- * Desktop Presence request identity (amendment to ADR-0016): the desktop
- * client stamps every hub HTTP call with its clientInfo name. Connection
- * presence (`desktopPairs`) needs a proxied ACP connection to a bridge, so a
- * cold hub (instances: 0, nothing to connect to) would open a terminal for
- * the very FIRST session create — the request itself is the one presence
- * signal that always exists. Every authorized stamped call also refreshes the
- * recent-request presence (DESKTOP_PRESENCE_TTL_MS), which is what keeps an
- * idle desktop — no open tab, no proxied connection — visible to the hub.
- */
 const DESKTOP_CLIENT_HEADER = "x-zcode-client";
 
 function requestIsDesktopClient(req: IncomingMessage): boolean {
@@ -1436,17 +1033,6 @@ function requestIsDesktopClient(req: IncomingMessage): boolean {
   if (typeof value === "string") return value === DESKTOP_CLIENT_NAME;
   return Array.isArray(value) && value.includes(DESKTOP_CLIENT_NAME);
 }
-
-/**
- * Why the hub considers the desktop app present for one incubation decision
- * (the diary line names it): a live proxied connection, the request's own
- * identity header, or a stamped call within the presence TTL. `null` = absent.
- *
- * `"engine"` is not a presence at all: a request for a non-ZCode engine
- * (ADR-0040) takes the same headless-with-reuse path unconditionally, because
- * no terminal surface hosts a relay — whatever the desktop app is doing.
- */
-type DesktopPresence = "connection" | "request" | "recent" | "engine";
 
 /**
  * Answer a workflow route for a non-ZCode engine's instance right here
@@ -1510,9 +1096,7 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
     probeGraceMs = PROBE_GRACE_MS,
     idleExitMs = IDLE_EXIT_MS,
     pingIntervalMs = PING_INTERVAL_MS,
-    tuiRegisterTimeoutMs = TUI_REGISTER_TIMEOUT_MS,
     relayRegisterTimeoutMs = RELAY_REGISTER_TIMEOUT_MS,
-    desktopPresenceTtlMs = DESKTOP_PRESENCE_TTL_MS,
     onIdleExit,
     onRestart,
     codePaths = defaultCodePaths(),
@@ -1521,7 +1105,6 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
     execEnabled,
     terminalPingIntervalMs = TERMINAL_PING_INTERVAL_MS,
     spawnServe = defaultSpawnServe,
-    terminalLaunches,
     staleVoteCooldownMs = STALE_VOTE_COOLDOWN_MS,
     probeEngine: probeEngineOption,
   } = options;
@@ -1611,33 +1194,6 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
   };
   const proxyPairs = new Set<{ client: WebSocket; bridge: WebSocket }>();
   /**
-   * Desktop Presence (amendment to ADR-0016): proxy pairs whose client
-   * initialized under DESKTOP_CLIENT_NAME. Membership is per connection —
-   * added at the pair's initialize (see startProxy), dropped by its teardown —
-   * so presence ends when the desktop app disconnects (close, crash, sleep
-   * past the keepalive) and visible-terminal incubation resumes for later
-   * creates. Sessions that already have a window are never touched.
-   */
-  const desktopPairs = new Set<{ client: WebSocket; bridge: WebSocket }>();
-  /**
-   * Desktop Presence by recent request: when the last AUTHORIZED call stamped
-   * with the desktop identity landed (0 = never). Refreshed by handleHttp for
-   * every route — the 15s discovery poll is the steady source, but any
-   * stamped call counts.
-   */
-  let desktopSeenAt = 0;
-  /**
-   * The one incubation-time presence verdict (amendment to ADR-0016). Checked
-   * at the endpoint, once per request — a desktop client dropping mid-flight
-   * never opens a window retroactively.
-   */
-  const desktopPresence = (req: IncomingMessage): DesktopPresence | null => {
-    if (desktopPairs.size > 0 || terminalRelay.controlAlive()) return "connection";
-    if (requestIsDesktopClient(req)) return "request";
-    if (desktopSeenAt > 0 && Date.now() - desktopSeenAt < desktopPresenceTtlMs) return "recent";
-    return null;
-  };
-  /**
    * The engine a routing request names (ADR-0040): `?backendKind=` or a body
    * field, ZCode when absent — what every client written before engines
    * existed asks for. A blank reads as absent. An unknown engine is refused
@@ -1663,14 +1219,9 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
    * incubation instead of racing a second detached process past the
    * findServe check (check-then-act). Check-then-set is one synchronous
    * block, so requests can only ever observe "no entry" one at a time.
-   * A resume incubation keys by session instead (ADR-0017) — concurrent
-   * resumes of different sessions each get their own window.
    */
   // Single-flight incubation (see joinIncubation below).
-  const serveIncubations = new Map<
-    string,
-    { kind: "tui" | "serve" | "resume"; promise: Promise<{ id: string; reused: boolean }> }
-  >();
+  const serveIncubations = new Map<string, { promise: Promise<{ id: string; reused: boolean }> }>();
 
   /**
    * Live serve instances for a workspace, oldest registration first. Scoped
@@ -1694,12 +1245,6 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
         canonicalPath(e.workspace) === wanted,
     );
   };
-
-  /** The live serve instance of a workspace and engine, if any. */
-  const findServeInstance = (
-    workspacePath: string,
-    backendKind: string = ZCODE_KIND,
-  ): InstanceEntry | undefined => findServeInstances(workspacePath, backendKind)[0];
 
   /**
    * The code a fresh spawn would load RIGHT NOW. Read per decision instead of
@@ -1772,23 +1317,15 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
   };
 
   /**
-   * Spawn a bridge and poll until it registers (or fails fast on child exit /
-   * timeout). Shared by every incubating endpoint for this workspace — all
-   * joiners see the same outcome. Kind picks the spawn surface and the
-   * payload: "tui" opens a visible terminal (remote session-create,
-   * ADR-0016), "resume" a visible terminal that boots straight into the
-   * requested session (ADR-0017), "serve" the detached headless bridge
-   * (background listing, ADR-0015). A non-ZCode engine (ADR-0040) always
-   * takes the headless form: no terminal surface hosts a relay, and the
-   * spawn carries its `--backend <kind>`.
+   * Spawn a detached headless serve bridge for one workspace and poll until it
+   * registers (or fails fast on child exit / timeout). Shared by every
+   * incubating endpoint for this workspace — all joiners see the same outcome.
+   * A non-ZCode engine (ADR-0040) carries its `--backend <kind>`.
    */
   const incubateServe = async (
     workspacePath: string,
-    kind: "tui" | "serve" | "resume",
-    sessionId?: string,
-    tabTitle?: string,
-    desktop: DesktopPresence | null = null,
     backendKind: string = ZCODE_KIND,
+    canSpawn: () => boolean = () => true,
   ): Promise<{ id: string; reused: boolean }> => {
     // Async spawn failures (ENOENT — the dir vanished between the whitelist
     // check and the spawn) arrive as an 'error' event with exitCode still
@@ -1798,8 +1335,6 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
     // Incubation correlation (ADR-0016/0017): the spawned bridge echoes this
     // back on every registration, so the poll pairs THIS spawn with ITS
     // registration even when several incubations race for one workspace.
-    // terminalTuiScript exports the var into the terminal's fresh shell; the
-    // detached serve spawn inherits it directly.
     const nonce = randomUUID();
     // The login-shell completion comes FIRST so the plumbing below overrides
     // it. This hub is a detached daemon whose birth env came from whatever
@@ -1820,316 +1355,62 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
       ZCODE_ACP_HUB_HOST: host,
       // ADR-0016: the incubated bridge registers as THIS project's serve
       // bridge (the hub's per-workspace dedupe matches it) and pins its
-      // session roots to the project cwd, so ADR-0014's whitelist
-      // semantics survive the visible-terminal lifecycle. The detached
-      // serve path ignores both (it hardcodes origin/serveMode itself).
+      // session roots to the project cwd, so ADR-0014's whitelist semantics
+      // survive.
       ZCODE_ACP_REMOTE_ORIGIN: "serve",
       ZCODE_ACP_REMOTE_PIN_CWD: "1",
     };
-    // The TUI CLI pid names ONE process tree and must never leak across
-    // trees: a hub born inside a TUI (or re-spawned by one of its bridges)
-    // carries it in process.env, and a bridge it later incubates headless
-    // would SIGTERM that UNRELATED tree's process group on its last close.
-    // The terminal script re-exports its own live $$ for real TUI spawns.
-    delete env.ZCODE_ACP_TUI_CLI_PID;
     // ADR-0040: the engine of an incubated bridge is the hub's decision
     // (`--backend`), never a ZCODE_ACP_BACKEND the login shell or this hub's
-    // birth env happens to carry — one exported in a rc file would otherwise
+    // birth env happens to carry — one exported in an rc file would otherwise
     // turn every ZCode serve bridge into a relay.
     delete env[BACKEND_ENV];
-    // Martty dock filter (tui.stats in the user config, DSH_TUI_STATS as the
-    // env fallback). Resolved HERE, per incubation, from a live file read:
-    // this hub is a detached daemon whose birth env predates most shell
-    // exports, so an inherited DSH_TUI_STATS would go stale the moment the
-    // user edits the preference (or would be missing entirely on a hub that
-    // never saw it). terminalTuiScript exports it into the terminal's fresh
-    // shell — launchd's environment would otherwise drop it, and martty
-    // reads the variable once at its own process start.
-    //
-    // Read from the completed env, not process.env: the fallback the user
-    // exported in their shell lives only in the login shell's environment.
-    const statsFilter = tuiStatsSegments(env);
-    if (statsFilter !== undefined) env.DSH_TUI_STATS = statsFilter;
-    // Desktop Presence (amendment to ADR-0016): while the desktop app is
-    // present — a proxied connection, the request's own identity header, or a
-    // stamped call within the presence TTL (see desktopPresence) —
-    // session-create AND resume incubate in the headless serve form: the
-    // desktop app is the presenting surface, so a terminal window would
-    // re-render the same stream for nobody (a resume's window was ADR-0017's
-    // mobile surface; a desktop-originated resume loads the session itself
-    // after attach). Decided HERE, before the env: the boot handshake vars
-    // below exist for the visible TUI surface, and arming them on a headless
-    // spawn breaks the bridge for every LATER connection (see the guards).
-    const desktopPresent = (kind === "tui" || kind === "resume") && desktop !== null;
-    // ADR-0040: a non-ZCode engine never gets a terminal window — the TUI is
-    // the ZCode engine's — so its create and resume take the headless form
-    // whatever the presence says, and its spawn carries the engine.
     const relay = isRelayKind(backendKind);
-    const headless = desktopPresent || relay;
     const engine = relay ? { backendKind } : {};
-    if (kind === "resume" && !headless) {
-      // ADR-0017: the requested session rides the env — terminalTuiScript
-      // exports every ZCODE_ACP_* var into the terminal's fresh shell, so the
-      // TUI boots into it. The detached serve fallback ignores it; the
-      // client attaches to the serve bridge and session/loads there instead.
-      env.ZCODE_ACP_RESUME_SESSION = sessionId;
-      // Banner handshake (see BOOT_RESUME_TRIGGER): martty auto-submits this
-      // text at boot, which drops its welcome banner and reveals the
-      // boot-replayed history without waiting for the user's first message.
-      // Must ride the env verbatim — martty reads it once at process start.
-      env.DSH_TUI_AUTOPROMPT = BOOT_RESUME_TRIGGER;
-    }
-    if (kind === "tui" && !headless) {
-      // Remote session-create binding: pre-generate the ACP session id BOTH
-      // the TUI window and the attaching phone adopt on their first
-      // session/new (ZCODE_ACP_BOOT_CREATE_SESSION tells the bridge to MINT it
-      // lazily rather than load an existing conversation). Without it each
-      // side mints its own placeholder — two sessions that never meet, the
-      // phone's conversation invisible in the window (verified by the
-      // 2026-09-06 diagnosis: martty drops every update addressed to the
-      // phone's session id, and its banner never yields).
-      //
-      // NEVER under Desktop Presence: that spawn is headless, so there is no
-      // window to bind to — and the bind is PER-BRIDGE and permanent
-      // (server.bootCreateBindSession), while the hub KEEPS REUSING this one
-      // serve bridge for later creates. Every later connection would claim
-      // the same stale id on its first session/new and "create" the session
-      // that is already open (observed 2026-11-04: three new-session clicks
-      // all landed on the previously opened conversation). Same reasoning for
-      // the resume env above: a headless bridge that never boot-resumed still
-      // carries ZCODE_ACP_RESUME_SESSION, and the next session/new on it
-      // would be served as a load of the old conversation.
-      env.ZCODE_ACP_RESUME_SESSION = randomUUID();
-      env.ZCODE_ACP_BOOT_CREATE_SESSION = "1";
-      // Same banner handshake as resume: the auto-submitted trigger drops
-      // martty's welcome banner so the window reveals the shared conversation.
-      env.DSH_TUI_AUTOPROMPT = BOOT_RESUME_TRIGGER;
-    }
-    if (kind !== "serve" && !headless) {
-      // Tab title (both visible-terminal kinds): "project · conversation"
-      // when the hub resolved the resume's title; session-create and a failed
-      // lookup fall back to the project name. Built with the same helper the
-      // bridge uses for its live updates (terminal-title.ts) so the title
-      // never churns when the bridge takes over the script's initial printf.
-      env.ZCODE_ACP_TAB_TITLE = sessionTabTitle(tabTitle, workspacePath);
-    }
-    // Desktop Presence already decided above (before the boot env, which it
-    // gates); warn here because the daemon's stderr is null in production, so
-    // the diary is the only place this state change is observable.
+    // On the detached daemon the diary is the only place this decision is
+    // observable.
     if (relay) {
-      // Same reason as below: on the detached daemon the diary is the only
-      // place this decision is observable.
-      warn(
-        `hub: incubating ${workspacePath} headless (engine ${backendKind} — no terminal surface)`,
-      );
-    } else if (desktopPresent) {
-      warn(
-        `hub: desktop app present (${desktop}) — incubating ${workspacePath} headless (Desktop Presence)`,
-      );
+      warn(`hub: incubating ${workspacePath} headless (engine ${backendKind})`);
     }
-    // Terminal preference list (ADR-0016 amendment): visible-terminal kinds
-    // walk it — a failed launch moves down at once, a window that never
-    // registers moves down at its timeout — and only the exhausted list
-    // falls back to the detached headless spawn. "serve" never pops a window.
-    const launches =
-      kind === "serve" || headless
-        ? []
-        : (terminalLaunches ?? resolveTerminalLaunches(remoteTerminalPrefs(env)));
-    let li = 0;
-    /**
-     * Try launches[li..] until one OPENS; advance li past every failure and
-     * leave it parked on the first opened attempt's successor. null = the
-     * remaining list failed/exhausted (caller falls back to headless).
-     */
-    const openNextTerminal = async (): Promise<ChildProcess | null> => {
-      while (li < launches.length) {
-        const attempt = launches[li]!;
-        li++;
-        try {
-          const opened = await spawnServe({
-            cwd: workspacePath,
-            kind: "tui",
-            env,
-            launch: attempt,
-          });
-          if (opened) {
-            opened.once("error", (e: Error) => {
-              spawnError = e;
-            });
-            spawnError = null;
-            log(
-              `hub: spawned terminal TUI via ${
-                attempt.kind === "shell"
-                  ? "command template"
-                  : attempt.kind === "ghosttyScript"
-                    ? `Ghostty (${attempt.app})`
-                    : attempt.kind === "warpUri"
-                      ? `Warp (${attempt.app})`
-                      : `open -a ${attempt.app}`
-              } for ${workspacePath} (pid ${opened.pid})`,
-            );
-            return opened;
-          }
-          warn(
-            `hub: terminal launch ${li}/${launches.length} failed to open — trying the next preference`,
-          );
-        } catch (e) {
-          warn(`hub: terminal launch threw: ${e instanceof Error ? e.message : String(e)}`);
-        }
-      }
-      return null;
-    };
     try {
-      const opened = await openNextTerminal();
-      if (opened) {
-        child = opened;
-      } else {
-        // Resume shares session-create's visible-terminal surface (and its
-        // detached-serve fallback for headless machines); only a background
-        // listing spawns the headless form — it must never pop a window.
-        const spawned = await spawnServe({
-          cwd: workspacePath,
-          kind: "serve",
-          env,
-          ...engine,
-        });
-        if (!spawned) throw new Error("headless spawn returned null");
-        child = spawned;
-        child.once("error", (e: Error) => {
-          spawnError = e;
-        });
-      }
+      if (!canSpawn()) throw new Error("hub closing");
+      const spawned = await spawnServe({ cwd: workspacePath, env, ...engine });
+      if (!spawned) throw new Error("headless spawn returned null");
+      child = spawned;
+      child.once("error", (e: Error) => {
+        spawnError = e;
+      });
     } catch (e) {
       warn(`hub: serve spawn failed: ${e instanceof Error ? e.message : String(e)}`);
       throw new Error("serve bridge spawn failed");
     }
     log(
-      `hub: incubating ${kind === "resume" ? "resume TUI" : kind === "tui" ? "terminal TUI" : "serve bridge"} for ${workspacePath} (pid ${child.pid})` +
+      `hub: incubating serve bridge for ${workspacePath} (pid ${child.pid})` +
         (relay ? ` [engine ${backendKind}]` : ""),
     );
     // A relay's budget covers its upstream handshake (RELAY_REGISTER_TIMEOUT_MS).
-    const budget = relay
-      ? relayRegisterTimeoutMs
-      : kind === "serve"
-        ? SERVE_REGISTER_TIMEOUT_MS
-        : tuiRegisterTimeoutMs;
-    let deadline = Date.now() + budget;
-    // One headless rescue per incubation — a second timeout means the rescue
-    // bridge also failed to register, and retrying again just burns time.
-    let rescued = false;
-    // A visible-terminal incubation (create OR resume) runs NEXT TO the serve
-    // bridge the listing already incubated, and several incubations can race
-    // for one workspace: the poll matches only a registration that is neither
-    // a pre-existing instance nor another incubation's bridge — otherwise a
-    // create would answer with the listing's headless bridge and the window
-    // would never be the returned instance. Only "serve" (the ensure-a-bridge
-    // listing) accepts any live registration. A nonce-less registration means
-    // a bridge older than the nonce protocol — accept it, or a legacy spawn
-    // could never satisfy its own incubation.
-    const preexisting = new Set<string>(
-      kind === "serve" ? [] : findServeInstances(workspacePath, backendKind).map((e) => e.id),
-    );
-    // A "serve" incubation exists to ensure a bridge that can serve NEW work,
+    const budget = relay ? relayRegisterTimeoutMs : SERVE_REGISTER_TIMEOUT_MS;
+    const deadline = Date.now() + budget;
+    // A serve incubation exists to ensure a bridge that can serve NEW work,
     // so a registration running code older than the disk does NOT satisfy it:
     // without this, the stale bridge the caller deliberately skipped answers
     // its own replacement's poll (the "accept any live registration" rule
-    // below) and the fresh spawn is wasted — the reported "new session, old
-    // model list" bug would survive the fix. Read once: a rebuild landing
+    // below) and the fresh spawn is wasted. Read once: a rebuild landing
     // mid-incubation is not this poll's business.
-    const spawnDisk = kind === "serve" ? await diskCodeNow() : null;
-    const acceptable = (e: InstanceEntry): boolean =>
-      spawnDisk === null || !bridgeRunsStaleCode(e, spawnDisk);
+    const spawnDisk = await diskCodeNow();
+    const acceptable = (e: InstanceEntry): boolean => !bridgeRunsStaleCode(e, spawnDisk);
     for (;;) {
       await new Promise<void>((resolve) => setTimeout(resolve, SERVE_REGISTER_POLL_MS).unref?.());
-      const candidates = findServeInstances(workspacePath, backendKind).filter(
-        (e) => !preexisting.has(e.id) && acceptable(e),
-      );
+      const candidates = findServeInstances(workspacePath, backendKind).filter(acceptable);
       const entry = candidates.find((e) => e.nonce === nonce) ?? candidates.find((e) => !e.nonce);
       if (entry) return { id: entry.id, reused: false };
       // The child dying is the honest fast-fail (missing cwd perms, port
       // exhaustion, crash) — without this check the loop burns the full budget.
-      // (A terminal TUI reports through the window itself, so only the
-      // timeout applies there.)
       if (spawnError || child.exitCode !== null || child.signalCode !== null) {
         warn(`hub: serve bridge for ${workspacePath} exited during startup`);
         throw new Error("serve bridge exited during startup");
       }
       if (Date.now() > deadline) {
-        // Slow-window fallback (session-create only): the TUI missed its
-        // registration budget (GUI cold start, skill/plugin scans ahead of the
-        // hub registration). A 502 makes the App retry, and every retry
-        // incubates ANOTHER window — the observed placeholder storm. Answer
-        // with the workspace's live headless serve bridge instead: the App
-        // attaches and can talk at once, and the late window registers on its
-        // own and is merely closable (ADR-0014 semantics unchanged — the
-        // headless serve spawn is already the documented no-GUI fallback).
-        if (kind === "tui") {
-          // Prefer a bridge on the current code — this create is about to be
-          // handed to it, and an old one would serve old handlers/model lists.
-          const fallback =
-            (await pickServeForNewWork(workspacePath, backendKind)) ??
-            findServeInstances(workspacePath, backendKind).find(
-              (e) => e.unhealthySince === undefined,
-            );
-          if (fallback) {
-            warn(
-              `hub: TUI for ${workspacePath} slow to register — ` +
-                `falling back to the live serve bridge`,
-            );
-            return { id: fallback.id, reused: true };
-          }
-        }
-        // Next terminal preference: the window opened but never registered —
-        // on a locked/display-asleep screen Ghostty's AppleScript tab opens
-        // fine but its surface init fails (error.OutOfMemory, ghostty
-        // #10712), leaving the tab dead on its error page (the fake child
-        // never exits, so the fast-fail above can't fire). Walk down the
-        // user's list with a fresh budget before giving up on windows.
-        if (kind !== "serve" && li < launches.length) {
-          warn(
-            `hub: terminal TUI for ${workspacePath} never registered — trying the next terminal preference`,
-          );
-          const next = await openNextTerminal();
-          if (next) {
-            deadline = Date.now() + Math.max(1_000, Math.min(budget, TUI_RETRY_BUDGET_MS));
-            continue;
-          }
-        }
-        // Headless rescue (once, after the terminal list is exhausted):
-        // spawn the SAME incubation headlessly — the session-bind env rides
-        // along (create's pre-generated id, resume's target) and the nonce is
-        // unchanged, so this very loop matches the rescue bridge's
-        // registration and answers with a working session either way. Never
-        // for a relay: it registers once its agent answered, and a second
-        // relay would only run the same handshake a second time.
-        if (!relay && kind !== "serve" && !rescued) {
-          rescued = true;
-          warn(
-            `hub: ${kind === "resume" ? "resume TUI" : "terminal TUI"} for ${workspacePath} ` +
-              `never registered — rescuing the request with a headless serve bridge`,
-          );
-          try {
-            const rescuedChild = await spawnServe({
-              cwd: workspacePath,
-              kind: "serve",
-              env,
-              ...engine,
-            });
-            if (!rescuedChild) throw new Error("rescue spawn returned null");
-            child = rescuedChild;
-            child.once("error", (e: Error) => {
-              spawnError = e;
-            });
-            spawnError = null;
-          } catch (e) {
-            warn(
-              `hub: headless rescue spawn failed: ${e instanceof Error ? e.message : String(e)}`,
-            );
-            throw new Error("serve bridge did not register in time");
-          }
-          deadline = Date.now() + Math.max(1_000, Math.min(budget, TUI_RETRY_BUDGET_MS));
-          continue;
-        }
         warn(`hub: serve bridge for ${workspacePath} never registered`);
         throw new Error("serve bridge did not register in time");
       }
@@ -2138,36 +1419,24 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
 
   /**
    * Single-flight incubation per workspace: concurrent endpoint calls join one
-   * spawn instead of racing duplicates. A "serve" caller (the listing) joins
-   * ANY in-flight incubation keyed to its workspace — the outcome it waits for
-   * is "a serve bridge is registered", whichever surface spawned it. A "tui"
-   * caller (session-create) joins only another tui: the visible window IS the
-   * feature (ADR-0016), so it never piggybacks on an invisible listing spawn.
-   * A "resume" caller joins only the exact same session (ADR-0017) — its map
-   * key carries the session id, so resumes of different sessions each get
-   * their own window.
-   *
-   * The key also carries the engine (ADR-0040): a workspace's ZCode incubation
-   * and its Antigravity one are two bridges, and neither may answer for the
-   * other. The ZCode engine keeps the bare key it always had.
+   * spawn instead of racing duplicates. The key carries the engine (ADR-0040):
+   * a workspace's ZCode incubation and its Antigravity one are two bridges,
+   * and neither may answer for the other. The ZCode engine keeps the bare key
+   * it always had.
    */
   const joinIncubation = (
     workspacePath: string,
-    kind: "tui" | "serve" | "resume",
-    sessionId?: string,
-    tabTitle?: string,
-    desktop: DesktopPresence | null = null,
     backendKind: string = ZCODE_KIND,
+    canSpawn?: () => boolean,
   ): Promise<{ id: string; reused: boolean }> => {
-    const scoped = sessionKey(backendKind, workspacePath);
-    const mapKey = kind === "resume" ? `${scoped}\u0000resume\u0000${sessionId ?? ""}` : scoped;
+    const mapKey = sessionKey(backendKind, workspacePath);
     const inflight = serveIncubations.get(mapKey);
-    if (inflight && (inflight.kind === kind || kind === "serve")) {
+    if (inflight) {
       log(`hub: joining the incubating serve bridge for ${workspacePath}`);
       return inflight.promise;
     }
-    const promise = incubateServe(workspacePath, kind, sessionId, tabTitle, desktop, backendKind);
-    serveIncubations.set(mapKey, { kind, promise });
+    const promise = incubateServe(workspacePath, backendKind, canSpawn);
+    serveIncubations.set(mapKey, { promise });
     // Drop the entry once settled (identity-checked — a newer incubation may
     // already have replaced it). The catch keeps the DERIVED promise handled;
     // the original is awaited by its creating request.
@@ -2178,6 +1447,114 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
         if (current && current.promise === promise) serveIncubations.delete(mapKey);
       });
     return promise;
+  };
+
+  const liveForPurge = (sessionId: string): boolean =>
+    [...instances.values()].some(
+      (entry) =>
+        entry.backendKind === ZCODE_KIND &&
+        Date.now() - entry.lastSeen <= heartbeatTimeoutMs &&
+        (entry.purgeLivenessUnknown ||
+          entry.purgeLiveSessionIds?.includes(sessionId) ||
+          entry.sessions.some((s) => s.sessionId === sessionId)),
+    );
+  const freshPurgeBridges = async (workspacePath: string) => {
+    const candidates = findServeInstances(workspacePath).filter(
+      (entry) =>
+        Date.now() - entry.lastSeen <= heartbeatTimeoutMs &&
+        entry.unhealthySince === undefined &&
+        (entry.queuedPurgeVersion ?? 0) >= 1,
+    );
+    if (!candidates.length) return [];
+    const disk = await diskCodeNow();
+    return candidates.filter(
+      (entry) => instances.get(entry.id) === entry && !bridgeRunsStaleCode(entry, disk),
+    );
+  };
+  const hubPurge = new HubPurge({
+    token,
+    dbPath: projectsDbPath,
+    live: liveForPurge,
+    select: async (workspacePath, state) => {
+      const candidates = await freshPurgeBridges(workspacePath);
+      return (
+        candidates.find((entry) => entry.unsupportedQueuedPurgeGeneration === undefined) ??
+        (state === "cleanup_pending" ||
+        state === "gave_up" ||
+        state === "executing" ||
+        state === "reconciling" ||
+        state === "incomplete_retry"
+          ? candidates[0]
+          : undefined)
+      );
+    },
+    incubate: async (workspacePath, canSpawn) => {
+      const candidates = await freshPurgeBridges(workspacePath);
+      if (candidates.length || !canSpawn()) return;
+      await joinIncubation(workspacePath, ZCODE_KIND, canSpawn);
+    },
+    markUnsupported: (bridge, generation) => {
+      const entry = instances.get(bridge.id);
+      if (
+        !entry ||
+        entry.port !== bridge.port ||
+        entry.pid !== bridge.pid ||
+        entry.startedAt !== bridge.startedAt
+      )
+        return;
+      const current = entry.queuedPurgeBackendGeneration ?? 0;
+      const failed =
+        typeof generation === "number" && Number.isSafeInteger(generation) ? generation : current;
+      if (failed >= current) {
+        entry.unsupportedQueuedPurgeGeneration = Math.max(
+          failed,
+          entry.unsupportedQueuedPurgeGeneration ?? 0,
+        );
+      }
+    },
+  });
+
+  /**
+   * The ONE bridge a maintenance sweep asks (POST /api/maintenance/
+   * orphan-archives). The CLI session store is machine-wide, so every ZCode
+   * serve backend reads the same rows and any of them can judge a candidate:
+   * asking each candidate's own workspace bridge would incubate one backend
+   * per project (53 on the first machine this ran on) for a verdict none of
+   * them computes locally. Fresh code only — a pre-route bridge answers 404,
+   * which the relay reports as unreachable — and an idle bridge first: a
+   * preview batch can block the asked backend's event loop for a scan. With
+   * no fresh bridge at all, incubate one for the first candidate workspace
+   * that still exists (a deleted project's rows need a bridge too; a known
+   * workspace stands in when every candidate's is gone).
+   */
+  const pickSweepBridge = async (
+    candidates: Array<{ workspacePath: string }>,
+    dbPath: string | undefined,
+  ): Promise<InstanceEntry | undefined> => {
+    const healthy = [...instances.values()].filter(
+      (e) => e.origin === "serve" && e.backendKind === ZCODE_KIND && e.unhealthySince === undefined,
+    );
+    const disk = await diskCodeNow();
+    const fresh = healthy.filter((e) => !bridgeRunsStaleCode(e, disk));
+    const found = fresh.find((e) => !e.sessions.some((s) => s.status === "running")) ?? fresh[0];
+    if (found) return found;
+    const paths = [
+      ...candidates.map((c) => c.workspacePath),
+      ...(await listKnownWorkspaces(dbPath)).map((k) => k.workspacePath),
+    ];
+    for (const workspacePath of paths) {
+      const isDirectory = await stat(workspacePath)
+        .then((s) => s.isDirectory())
+        .catch(() => false);
+      if (!isDirectory) continue;
+      try {
+        return instances.get((await joinIncubation(workspacePath)).id);
+      } catch (e) {
+        warn(`hub: orphan sweep incubation failed: ${e instanceof Error ? e.message : String(e)}`);
+        return undefined;
+      }
+    }
+    return undefined;
   };
 
   /**
@@ -2259,8 +1636,8 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
    * Reject a WS upgrade with a real HTTP status before destroying. A bare
    * destroy leaves the client's upgrade request hanging on an opaque
    * ECONNRESET — the `ws` client surfaces that as an error on its internal
-   * upgrade request with no clean signal, so machine clients (the TUI's hub
-   * client included) hang or crash on it instead of reading the reason.
+   * upgrade request with no clean signal, so machine clients hang or crash on
+   * it instead of reading the reason.
    */
   const rejectUpgrade = (socket: Duplex, status: number, reason: string): void => {
     try {
@@ -2385,12 +1762,6 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
       res.end("ok");
       return;
     }
-    // Desktop Presence by recent request: every AUTHORIZED call the desktop
-    // client stamped refreshes the TTL (the 15s discovery poll in practice).
-    // Authorization first — a bare header must never suppress windows. The
-    // routes re-check authorization themselves; this extra compare only runs
-    // for stamped requests.
-    if (requestIsDesktopClient(req) && authorized(req, url, token)) desktopSeenAt = Date.now();
     if (url.pathname === "/api/instances" && req.method === "GET") {
       if (!authorized(req, url, token)) {
         res.writeHead(401, { "Content-Type": "text/plain" });
@@ -2526,9 +1897,9 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
       }
       return;
     }
-    // GET /api/quota/dock — the compact quota-dock string for the TUI
-    // refresher (ADR-0021). Account-level like /api/quota; hub-side cache is
-    // the only caching layer, so clients must not store stale copies.
+    // GET /api/quota/dock — the compact one-line quota string (ADR-0021).
+    // Account-level like /api/quota; hub-side cache is the only caching layer,
+    // so clients must not store stale copies.
     if (url.pathname === "/api/quota/dock" && req.method === "GET") {
       if (!authorized(req, url, token)) {
         res.writeHead(401, { "Content-Type": "text/plain" });
@@ -2669,21 +2040,8 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
       );
       return;
     }
-    // POST /api/projects/delete — soft-delete a project (tombstones, not a
-    // purge): every tasks row of the workspace gets deleted=1, so the project
-    // vanishes from GET /api/projects and POST /api/instances above (unknown
-    // project), its sessions from every listing, and the desktop App's
-    // sidebar too (same index). The backend store keeps all conversation
-    // bytes; a NEW session in that project re-adds a fresh row and the
-    // project reappears — a hide, not a ban. Idempotent: 0 rows flipped is
-    // still ok (already deleted / never known).
-    //
-    // `{"purge": true}` (machine-armed via delete.purge config / env, #376):
-    // after tombstoning, physically destroy each session's bytes through a
-    // serve bridge's v4 deletion face — the same per-session handler the
-    // instance delete proxy uses. The tombstones apply first regardless, so
-    // a failed/unavailable purge degrades to the plain soft delete (reported
-    // per id in `skipped`, never as a failed request).
+    // Armed deletes persist the authorized task snapshot before projecting
+    // tombstones or sending any work to a bridge.
     if (url.pathname === "/api/projects/delete" && req.method === "POST") {
       if (!authorized(req, url, token)) {
         res.writeHead(401, { "Content-Type": "text/plain" });
@@ -2691,14 +2049,26 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
         return;
       }
       const body = await readJson(req);
-      const rawPath = (body as { workspacePath?: unknown } | undefined)?.workspacePath;
+      const rawPath = body?.workspacePath;
       const workspacePath = typeof rawPath === "string" ? rawPath.trim() : "";
       if (!workspacePath) {
         res.writeHead(400, { "Content-Type": "text/plain" });
         res.end("workspacePath required");
         return;
       }
-      const purge = (body as { purge?: unknown } | undefined)?.purge === true;
+      const purge = body?.purge === true;
+      const ids = body?.ids;
+      if (
+        ids !== undefined &&
+        (!purge ||
+          !Array.isArray(ids) ||
+          ids.length === 0 ||
+          ids.some((id) => typeof id !== "string" || !isPurgeSessionId(id)))
+      ) {
+        res.writeHead(400, { "Content-Type": "text/plain" });
+        res.end("ids must be a non-empty array of valid session ids and requires purge: true");
+        return;
+      }
       if (purge && !hardDeleteArmed()) {
         res.writeHead(403, { "Content-Type": "text/plain" });
         res.end(
@@ -2706,72 +2076,154 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
         );
         return;
       }
-      const deletedTasks = await softDeleteWorkspaceTasks(workspacePath, projectsDbPath);
-      // One purge request bounds its relay fan-out; ids past the cap stay
-      // tombstoned and are REPORTED as skipped — a silent truncation would
-      // read as "bytes destroyed" for sessions nobody purged.
-      const PURGE_REQUEST_CAP = 200;
-      const allIds = purge ? await workspaceTaskIds(workspacePath, projectsDbPath) : [];
-      const ids = allIds.slice(0, PURGE_REQUEST_CAP);
-      const overflowSkipped = allIds.slice(PURGE_REQUEST_CAP).map((id) => ({
-        id,
-        reason: `purge request cap (${PURGE_REQUEST_CAP}) — re-issue to continue`,
-      }));
-      if (!purge || ids.length === 0) {
-        res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
-        res.end(
-          JSON.stringify({ ok: true, deletedTasks, ...(purge ? { purged: [], skipped: [] } : {}) }),
-        );
-        return;
-      }
-      // Same serve-bridge selection order as the history listing (fresh →
-      // incubate → any healthy): the v4 deletion face runs on the bridge's
-      // backend, and the hub is only a byte proxy with no backend of its own.
-      let entry = await pickServeForNewWork(workspacePath);
-      if (!entry) {
-        try {
-          const incubated = await joinIncubation(workspacePath, "serve");
-          entry =
-            instances.get(incubated.id) ??
-            findServeInstances(workspacePath).find((x) => x.unhealthySince === undefined);
-        } catch (e) {
-          warn(`hub: purge incubation failed: ${e instanceof Error ? e.message : String(e)}`);
-          entry = findServeInstances(workspacePath).find((x) => x.unhealthySince === undefined);
-        }
-      }
-      if (!entry) {
-        // Tombstones already applied — partial success, not a failure: the
-        // client may re-issue the purge once a serve bridge exists.
-        res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
-        res.end(
-          JSON.stringify({
-            ok: true,
-            deletedTasks,
-            purged: [],
-            skipped: ids.map((id) => ({ id, reason: "no serve bridge" })),
-            warning: "tombstones applied; no serve bridge available for the purge",
-          }),
-        );
-        return;
-      }
-      const target = entry;
-      const purged: string[] = [];
-      const skipped: Array<{ id: string; reason: string }> = [...overflowSkipped];
-      let next = 0;
-      // Bounded fan-out: 4 concurrent relays is enough throughput for the
-      // per-id preview→execute round-trips without hammering one backend.
-      const workers = Array.from({ length: Math.min(4, ids.length) }, async () => {
-        while (next < ids.length) {
-          const id = ids[next++]!;
-          const out = await relaySessionPurge(target.port, id);
-          if (out === null) skipped.push({ id, reason: "bridge unreachable" });
-          else if (out.purged) purged.push(id);
-          else skipped.push({ id, reason: out.reason ?? "not purged" });
-        }
+      const result = purge
+        ? await hubPurge.request(workspacePath, ids as string[] | undefined)
+        : { ok: true, deletedTasks: await softDeleteWorkspaceTasks(workspacePath, projectsDbPath) };
+      res.writeHead(result ? 200 : 503, {
+        "Content-Type": "application/json",
+        "Cache-Control": "no-store",
+        ...(!result && { "Retry-After": "1" }),
       });
-      await Promise.all(workers);
+      res.end(
+        JSON.stringify(
+          result ?? { ok: false, retryable: true, error: "purge storage unavailable" },
+        ),
+      );
+      return;
+    }
+    if (url.pathname === "/api/projects/purge-status" && req.method === "GET") {
+      if (!authorized(req, url, token)) {
+        res.writeHead(401, { "Content-Type": "text/plain" });
+        res.end("unauthorized");
+        return;
+      }
+      const result = await purgeQueue.status(
+        url.searchParams.get("workspacePath") ?? undefined,
+        url.searchParams.get("requestId") ?? undefined,
+        url.searchParams.get("includeSettled") === "1",
+      );
+      res.writeHead(result.kind === "ok" ? 200 : 503, {
+        "Content-Type": "application/json",
+        "Cache-Control": "no-store",
+        ...(result.kind !== "ok" && { "Retry-After": "1" }),
+      });
+      res.end(
+        JSON.stringify(
+          result.kind === "ok"
+            ? { entries: result.value }
+            : { retryable: true, error: "purge storage unavailable" },
+        ),
+      );
+      return;
+    }
+    // The Bridge checks the preview's full owned set, including child SIDs
+    // the Hub could not know when it issued the claim.
+    if (url.pathname === "/api/projects/purge-live" && req.method === "POST") {
+      if (
+        !["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(req.socket.remoteAddress ?? "") ||
+        !authorized(req, url, token)
+      ) {
+        res.writeHead(401, { "Content-Type": "text/plain" });
+        res.end("unauthorized");
+        return;
+      }
+      const ids = (await readJson(req))?.ids;
+      if (
+        !Array.isArray(ids) ||
+        !ids.length ||
+        ids.length > 64 ||
+        ids.some((id) => typeof id !== "string" || !isPurgeSessionId(id))
+      ) {
+        res.writeHead(400, { "Content-Type": "text/plain" });
+        res.end("invalid session IDs");
+        return;
+      }
       res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
-      res.end(JSON.stringify({ ok: true, deletedTasks, purged, skipped }));
+      res.end(JSON.stringify({ live: ids.some(liveForPurge) }));
+      return;
+    }
+    // POST /api/maintenance/orphan-archives — drop task-index rows whose
+    // session data the backend no longer has.
+    //
+    // Why: the desktop App's archive management can only permanently delete
+    // a session the CLI store still holds. Its preview answers `not-found`
+    // otherwise, and upstream has no "the bytes are already gone, drop the
+    // index row" path — so a store that was rebuilt or migrated leaves rows
+    // that can never be removed from the App. This route is that path.
+    //
+    // The decision is NOT made here: every candidate is relayed to ONE serve
+    // bridge (pickSweepBridge — the store is machine-wide), which asks the
+    // backend's own v4 deletion preview (`blockedReason: "not-found"` /
+    // `completed` ⇒ dead). Only a `dead` verdict removes a row, and only the
+    // INDEX row is removed — no bytes are touched, so this is not gated on
+    // `delete.purge`. `alive` and failed verdicts keep their rows and are
+    // reported back.
+    //
+    // `dryRun: true` returns the same count without deleting anything, and
+    // `includeLive: true` widens the candidate set to visible rows as well
+    // (default: archived rows, the ones the App can actually get stuck on).
+    // One request covers every candidate of the scope — there is no page or
+    // cap to re-issue, because a window that starts at the first row never
+    // advances past a run of rows that are all alive.
+    if (url.pathname === "/api/maintenance/orphan-archives" && req.method === "POST") {
+      if (!authorized(req, url, token)) {
+        res.writeHead(401, { "Content-Type": "text/plain" });
+        res.end("unauthorized");
+        return;
+      }
+      const body = (await readJson(req)) as { dryRun?: unknown; includeLive?: unknown } | null;
+      const dryRun = body?.dryRun === true;
+      const includeLive = body?.includeLive === true;
+      const rows = await maintenanceTaskRows({ includeLive }, projectsDbPath);
+      const dead: string[] = [];
+      const kept: Array<{ id: string; reason: string }> = [];
+      const skipped: Array<{ id: string; reason: string }> = [];
+      const entry = rows.length > 0 ? await pickSweepBridge(rows, projectsDbPath) : undefined;
+      if (rows.length > 0 && !entry) {
+        for (const row of rows) skipped.push({ id: row.taskId, reason: "no serve bridge" });
+      }
+      for (let at = 0; entry && at < rows.length; at += ORPHAN_RELAY_CHUNK) {
+        const chunk = rows.slice(at, at + ORPHAN_RELAY_CHUNK);
+        const asked = new Set(chunk.map((row) => row.taskId));
+        const verdicts = await relayOrphanInspection(
+          entry.port,
+          chunk.map((row) => ({
+            sessionId: row.taskId,
+            workspacePath: row.workspacePath,
+          })),
+        );
+        if (verdicts === null) {
+          for (const row of chunk) skipped.push({ id: row.taskId, reason: "bridge unreachable" });
+          continue;
+        }
+        // Verdicts are aligned with what THIS chunk asked — an id the bridge
+        // did not get from us is ignored, never acted on.
+        const seen = new Set<string>();
+        for (const verdict of verdicts) {
+          if (!asked.has(verdict.sessionId)) continue;
+          seen.add(verdict.sessionId);
+          if (verdict.verdict === "dead") dead.push(verdict.sessionId);
+          else kept.push({ id: verdict.sessionId, reason: verdict.reason ?? "alive" });
+        }
+        // A bridge that dropped candidates answered for fewer ids than asked —
+        // the missing ones were never judged, so they are skipped, not removed.
+        for (const row of chunk)
+          if (!seen.has(row.taskId)) skipped.push({ id: row.taskId, reason: "no verdict" });
+      }
+      let removed = 0;
+      for (let at = 0; !dryRun && at < dead.length; at += ORPHAN_RELAY_CHUNK)
+        removed += await deleteTaskRows(dead.slice(at, at + ORPHAN_RELAY_CHUNK), projectsDbPath);
+      res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          dryRun,
+          checked: rows.length,
+          removed: dryRun ? dead.length : removed,
+          kept,
+          skipped,
+        }),
+      );
       return;
     }
     // GET /api/projects/sessions?workspacePath=… — the project's backend
@@ -2848,21 +2300,13 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
         // showing history from an old bridge still beats 502ing).
         let entry = await pickServeForNewWork(workspacePath, backendKind);
         if (!entry) {
-          // "serve": a background listing must not pop a terminal window
-          // (ADR-0015) — only session-create does (ADR-0016). joinIncubation
-          // makes concurrent listings (and a listing racing a create) share
-          // one spawn instead of doubling bridges. The incubation's OWN id is
-          // the target — re-looking-up with findServeInstance would name the
-          // stale bridge again (it sorts oldest-first).
+          // joinIncubation makes concurrent listings (and a listing racing a
+          // create) share one spawn instead of doubling bridges. The
+          // incubation's OWN id is the target — re-looking-up with
+          // findServeInstance would name the stale bridge again (it sorts
+          // oldest-first).
           try {
-            const incubated = await joinIncubation(
-              workspacePath,
-              "serve",
-              undefined,
-              undefined,
-              null,
-              backendKind,
-            );
+            const incubated = await joinIncubation(workspacePath, backendKind);
             entry =
               instances.get(incubated.id) ??
               findServeInstances(workspacePath, backendKind).find(
@@ -2879,7 +2323,10 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
           throw new Error("serve bridge did not register");
         }
         const qs = pagination.toString();
-        const payload = await fetchBridgeSessions(entry.port, qs ? `?${qs}` : "");
+        const timeoutMs = isRelayKind(backendKind)
+          ? RELAY_SESSION_LIST_TIMEOUT_MS
+          : SESSION_LIST_TIMEOUT_MS;
+        const payload = await fetchBridgeSessions(entry.port, qs ? `?${qs}` : "", timeoutMs);
         // The response shape is the one every client before engines read: the
         // engine is the request's own parameter, echoed nowhere.
         res.writeHead(200, {
@@ -2903,31 +2350,18 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
       return;
     }
     // POST /api/instances — create a bridge for one known project, or RESUME
-    // one of its closed sessions (optional sessionId, ADR-0017). BOTH paths
-    // incubate a VISIBLE interactive TUI in the user's terminal (ADR-0016 as
-    // amended, macOS; ZCODE_ACP_HUB_TERMINAL=0 / headless falls back to the
-    // detached `zcode-acp serve` of ADR-0014). Without a sessionId the TUI
-    // starts a fresh conversation; with one — the backend store id from the
-    // ADR-0015 listing — it boots straight into that session. Neither path
-    // reuses a live serve bridge: the App flow always runs the history
-    // listing first, which incubates a headless serve instance, and reuse
-    // would mean the window can never open (the pre-amendment behaviour).
-    // Desktop Presence inverts both rules (see desktopPresence below): no
-    // window is coming, so the workspace's live serve bridge hosts the session
-    // too, and only a workspace without one spawns — headless.
-    // The hub waits for the bridge's heartbeat registration; the bridge lives
-    // its own life afterwards (a terminal TUI until the window closes, a
-    // serve bridge on its idle timer). Concurrent identical POSTs join one
-    // in-flight incubation; a create and a resume, or two different sessions,
-    // each get their own window. Accepted bound: a hub restart clears the
-    // instance table, so a POST inside the bridges' ≤10s re-registration
-    // window may incubate a duplicate — harmless (the extra window is
-    // closable; background serve bridges dedupe by workspace elsewhere).
+    // one of its closed sessions (optional sessionId, ADR-0017). Both paths
+    // reuse the workspace's live serve bridge (the listing's or an earlier
+    // create's) when one is healthy and on the current code, and otherwise
+    // incubate a detached headless `zcode-acp serve` bridge (ADR-0014). A
+    // resume prefers the bridge that HOLDS the session live: two bridges must
+    // never load one conversation. Concurrent identical POSTs join one
+    // in-flight incubation. The hub waits for the bridge's heartbeat
+    // registration; the bridge lives its own life afterwards on its idle timer.
     // `backendKind` (ADR-0040) selects the engine — ZCode when absent. A
     // non-ZCode engine is served by a headless relay: the workspace's live one
     // of that engine is reused, else one is spawned as `serve --backend
-    // <kind>`. No terminal window hosts a relay (the TUI is the ZCode
-    // engine's), so both create and resume take the headless path for it.
+    // <kind>`.
     if (url.pathname === "/api/instances" && req.method === "POST") {
       if (!authorized(req, url, token)) {
         res.writeHead(401, { "Content-Type": "text/plain" });
@@ -2950,15 +2384,12 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
         res.end("invalid sessionId — session id expected");
         return;
       }
-      // The engine the session runs on (ADR-0040): ZCode when absent. A
-      // non-ZCode engine is served by a headless relay — the terminal surface
-      // is the ZCode engine's — so below it always takes the headless path.
+      // The engine the session runs on (ADR-0040): ZCode when absent.
       const backendKind = requestBackendKind(
         (body as { backendKind?: unknown } | undefined)?.backendKind,
         res,
       );
       if (backendKind === null) return;
-      const relay = isRelayKind(backendKind);
       const known = await listKnownWorkspaces(projectsDbPath);
       // The known-project list is the default whitelist; the configured
       // remote.projectRoots widen it to any existing subdirectory under a
@@ -2989,9 +2420,8 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
       // ("user", the default — older clients and every manual re-launch keep
       // working). Auto never resurrects a session the user closed from
       // another surface; user always may, and clears the stone so later
-      // autos track the reopened truth. Ordered before the Desktop Presence
-      // reuse on purpose: for an auto, closed beats any holder the stale
-      // cache still names.
+      // autos track the reopened truth. Ordered before the reuse on purpose:
+      // for an auto, closed beats any holder the stale cache still names.
       const intent =
         (body as { intent?: unknown } | undefined)?.intent === "auto" ? "auto" : "user";
       if (resumeSid && intent === "auto" && isSessionClosed(backendKind, resumeSid)) {
@@ -3004,118 +2434,38 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
         // id spelling of it must stop being refused.
         clearClosedSession(backendKind, resumeSid);
       }
-      // Desktop Presence (amendment to ADR-0016): the desktop app is the
-      // presenting surface, so no window opens — and with no window to be the
-      // feature, the pre-amendment reuse is right again: the workspace's live
-      // serve bridge (the listing's, an earlier create's, an open window's)
-      // hosts this session too. The client attaches and session/new-s or
-      // session/loads there, exactly as it already does after a headless
-      // rescue — one bridge and one backend process per project instead of
-      // one per session. A resume prefers the bridge that holds the session
-      // LIVE (any origin): two bridges must never load one conversation. Only
-      // a workspace with no live serve bridge still spawns, headless. An
-      // unhealthy-marked bridge is skipped (a dead one would fail the dial
-      // and only be pruned afterwards); a stalled-but-alive one costs a
-      // duplicate, the status quo before this reuse.
-      const desktop = relay ? "engine" : desktopPresence(req);
-      if (desktop) {
-        // A resume must still land on the bridge that holds the conversation
-        // LIVE, stale code or not: two bridges loading one session is a
-        // double-write. Only NEW work (a create, or a resume of an idle
-        // conversation) takes the staleness check. The holder is looked for
-        // among THIS engine's bridges: a relay never hosts a ZCode session,
-        // nor the reverse.
-        const holder = resumeSid
-          ? Array.from(instances.values()).find(
-              (e) =>
-                e.backendKind === backendKind && e.sessions.some((s) => s.sessionId === resumeSid),
-            )
-          : undefined;
-        const live = holder ?? (await pickServeForNewWork(workspacePath, backendKind));
-        if (live) {
-          // warn (not log): the diary is the only place this decision is
-          // observable on the detached daemon (the phone's create that
-          // deliberately did NOT open a window).
-          const what = resumeSid ? `resume ${resumeSid.slice(0, 8)}` : "create";
-          warn(
-            relay
-              ? `hub: ${what} for ${workspacePath} reuses ${live.origin} bridge ${live.id} (engine ${backendKind} — no terminal surface)`
-              : `hub: desktop app present (${desktop}) — ` +
-                  `${what} for ${workspacePath} reuses ${live.origin} bridge ${live.id}`,
-          );
-          res.writeHead(200, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ id: live.id, reused: true }));
-          return;
-        }
-      }
-      if (resumeSid) {
-        // Tab title, best-effort: the App browsed this conversation through
-        // the serve bridge's /sessions history, which is normally still live
-        // and still holds the title. Every miss (no live instance, id beyond
-        // the page, slow fetch) falls back to the project name inside
-        // incubateServe — the window must never wait on this lookup.
-        let tabTitle: string | undefined;
-        const titleSource = relay ? undefined : findServeInstance(workspacePath);
-        if (titleSource) {
-          const row = await withTimeout(
-            fetchBridgeSessions(titleSource.port, "?limit=200")
-              .then((payload) =>
-                (payload.sessions ?? []).find(
-                  (s) => (s as { sessionId?: unknown }).sessionId === resumeSid,
-                ),
-              )
-              .catch(() => undefined),
-            TITLE_LOOKUP_BUDGET_MS,
-          );
-          tabTitle = sanitizeTabTitle((row as { title?: unknown } | undefined)?.title);
-        }
-        // Resume never reuses the live serve bridge: the window IS the
-        // feature for MOBILE-originated resumes (the attaching client and the
-        // terminal share one bridge and one backend process for the session;
-        // ADR-0017). Under Desktop Presence the reuse above already answered
-        // when a live bridge existed; what reaches here incubates headless
-        // (the client loads the session itself after attach). A bogus id
-        // still gets its honest spawn — the surface shows the load failure
-        // and falls back to a fresh session, the same honesty as a window
-        // that dies early (ADR-0016 §4).
-        const incubation = joinIncubation(
-          workspacePath,
-          "resume",
-          resumeSid,
-          tabTitle,
-          desktop,
-          backendKind,
-        );
-        try {
-          const out = await incubation;
-          res.writeHead(200, { "Content-Type": "application/json" });
-          res.end(JSON.stringify(out));
-        } catch (e) {
-          res.writeHead(502, { "Content-Type": "text/plain" });
-          res.end(e instanceof Error ? e.message : "serve bridge failed");
-        }
+      // Reuse the workspace's live serve bridge for the new session: the
+      // client attaches and session/new-s there, one bridge and one backend
+      // process per project instead of one per session. A resume prefers the
+      // bridge that HOLDS the session LIVE (any origin): two bridges must never
+      // load one conversation. Only a workspace with no live serve bridge
+      // spawns, headless. An unhealthy-marked bridge is skipped (a dead one
+      // would fail the dial and only be pruned afterwards); a stalled-but-alive
+      // one costs a duplicate, the status quo before this reuse.
+      //
+      // A resume must still land on the bridge that holds the conversation
+      // LIVE, stale code or not: only NEW work (a create, or a resume of an
+      // idle conversation) takes the staleness check. The holder is looked for
+      // among THIS engine's bridges: a relay never hosts a ZCode session, nor
+      // the reverse.
+      const holder = resumeSid
+        ? Array.from(instances.values()).find(
+            (e) =>
+              e.backendKind === backendKind && e.sessions.some((s) => s.sessionId === resumeSid),
+          )
+        : undefined;
+      const live = holder ?? (await pickServeForNewWork(workspacePath, backendKind));
+      if (live) {
+        const what = resumeSid ? `resume ${resumeSid.slice(0, 8)}` : "create";
+        warn(`hub: ${what} for ${workspacePath} reuses ${live.origin} bridge ${live.id}`);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ id: live.id, reused: true }));
         return;
       }
-      // Session-create ALWAYS incubates a VISIBLE terminal TUI (ADR-0016 as
-      // amended) — UNLESS Desktop Presence applies (see desktopPresence; a
-      // workspace with a live bridge was already answered above, so what
-      // reaches here under presence spawns headless). The App flow lists the
-      // project's history first, which incubates a headless serve bridge —
-      // reusing that instance (the original behaviour) meant a window could
-      // NEVER open once the project was browsed, and every create ran
-      // invisibly in the background. The answer is the NEW spawn's instance;
-      // concurrent identical POSTs join one incubation, and the detached
-      // headless serve spawn remains the fallback (no GUI / gated off / open
-      // failure). Clients that want a headless attach use the listing's
-      // instance id instead of this POST.
-      const incubation = joinIncubation(
-        workspacePath,
-        "tui",
-        undefined,
-        undefined,
-        desktop,
-        backendKind,
-      );
+      // No live bridge: incubate a fresh headless one. A resume loads nothing
+      // on its own — the client runs session/load after attach — so a bogus id
+      // still gets its honest spawn.
+      const incubation = joinIncubation(workspacePath, backendKind);
       try {
         const out = await incubation;
         res.writeHead(200, { "Content-Type": "application/json" });
@@ -3251,14 +2601,13 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
       req.on("close", () => upstream.destroy());
       return;
     }
-    // POST /api/instances/{id}/shutdown — the remote "close the session
-    // window" gesture (ADR-0016/0017). For a TUI-incubated instance it tears
-    // the whole window tree down (see the tuiPid note below); for a headless
-    // serve bridge it kills just the bridge. Only instances this hub (or a
-    // remote app via it) brought up may be killed — a serve-origin bridge or
-    // any incubation-nonce carrier. An editor-origin bridge without a nonce
-    // lives inside the user's editor; killing it would take the editor's
-    // agent connection down, so those are refused (403).
+    // POST /api/instances/{id}/shutdown — the remote "close the session"
+    // gesture (ADR-0016/0017): retires the advertised sessions, then kills the
+    // headless serve bridge. Only instances this hub (or a remote app via it)
+    // brought up may be killed — a serve-origin bridge or any incubation-nonce
+    // carrier. An editor-origin bridge without a nonce lives inside the user's
+    // editor; killing it would take the editor's agent connection down, so
+    // those are refused (403).
     const shutdownMatch = url.pathname.match(/^\/api\/instances\/([^/]+)\/shutdown$/);
     if (shutdownMatch && req.method === "POST") {
       req.resume(); // no body — drain so the client connection closes cleanly
@@ -3288,7 +2637,7 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
       // route per advertised session ({force:true} — the gesture is "end
       // it", so an in-flight turn is cancelled instead of refusing), which
       // runs discovery retirement, the durable close record, and the
-      // session_closed fan-out (martty drops its tab cleanly), and answers
+      // session_closed fan-out (attached clients drop the tab cleanly), and answers
       // EVERY id spelling of each conversation. A wedged or older bridge
       // falls back to hub-side stamps on the advertised spelling; the
       // tombstone still 409s the auto resume ladder, and the idempotent
@@ -3308,36 +2657,11 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
             `${spellings.length} id spelling(s) stamped`,
         );
       }
-      // TUI-incubated instance: the registered bridge is only the LEAF of the
-      // window's tree (cli → martty → bridge); killing it alone leaves the
-      // terminal window alive on a dead-agent error page (observed live
-      // 2026-09-19: shutdown 200'd, the window stayed). tuiPid — the
-      // incubation script's $$, exec'd into the CLI — names the whole tree:
-      // the group signal covers session-leader terminals (Terminal.app), the
-      // direct signals tear tab-hosted launches (Ghostty/Warp, where the
-      // group ESRCHs) via tui.ts's SIGTERM forward to martty. Mirrors
-      // terminateAfterFlush in session-close-endpoint.ts. Headless serve
-      // bridges (no tuiPid) keep the plain bridge kill — they have no tree.
-      const tuiPid =
-        entry.tuiPid !== undefined &&
-        Number.isInteger(entry.tuiPid) &&
-        entry.tuiPid > 1 &&
-        entry.tuiPid !== process.pid
-          ? entry.tuiPid
-          : undefined;
-      const directPids = [...(tuiPid !== undefined ? [tuiPid] : []), entry.pid].filter(
-        (pid, i, all) =>
-          Number.isInteger(pid) && pid > 1 && pid !== process.pid && all.indexOf(pid) === i,
+      // Headless serve bridges have no window tree: the registered pid is the
+      // bridge itself, so the plain SIGTERM is the whole job.
+      const directPids = [entry.pid].filter(
+        (pid) => Number.isInteger(pid) && pid > 1 && pid !== process.pid,
       );
-      if (tuiPid !== undefined) {
-        try {
-          process.kill(-tuiPid, "SIGTERM");
-          log(`hub: instance ${entry.id} shutdown — SIGTERM to TUI process group ${tuiPid}`);
-        } catch {
-          // Tab-hosted launch: the group ESRCHs — the direct pids below
-          // still tear the tree down.
-        }
-      }
       if (directPids.length === 0) {
         res.writeHead(409, { "Content-Type": "text/plain" });
         res.end(`instance has no killable pid (${entry.pid})`);
@@ -3348,8 +2672,7 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
           process.kill(pid, "SIGTERM");
           log(`hub: instance ${entry.id} (pid ${pid}) shut down from remote`);
         } catch (e) {
-          // ESRCH = already gone (e.g. the tree died with an earlier signal);
-          // anything else is a real failure to report.
+          // ESRCH = already gone; anything else is a real failure to report.
           if ((e as NodeJS.ErrnoException).code !== "ESRCH") {
             warn(
               `hub: shutdown of instance ${entry.id} (pid ${pid}) failed: ` +
@@ -3547,12 +2870,23 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
         const backendKind =
           typeof body.backendKind === "string" && body.backendKind ? body.backendKind : ZCODE_KIND;
         const prev = instances.get(id);
+        const capability = queuedPurgeCapability(body, backendKind);
+        const unsupported = prev?.unsupportedQueuedPurgeGeneration;
+        const pid = typeof body.pid === "number" ? body.pid : 0;
+        const reportedStart =
+          typeof body.startedAt === "number" && Number.isFinite(body.startedAt)
+            ? body.startedAt
+            : undefined;
+        const sameBridge =
+          prev?.port === bridgePort &&
+          prev?.pid === pid &&
+          (reportedStart === undefined || reportedStart === prev.startedAt);
         // A fresh entry drops any unhealthySince probe mark — a bridge alive
         // enough to heartbeat is alive, whatever its port did during a stall.
         instances.set(id, {
           id,
           port: bridgePort,
-          pid: typeof body.pid === "number" ? body.pid : 0,
+          pid,
           // The registrant's own start time when it sends one, else the hub's
           // clock. The sender knows its real boot instant; the hub's `Date.now()`
           // is skewed by however long the register took to arrive, and a bridge
@@ -3561,23 +2895,23 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
           // load-bearing: it is the tie-break when two bridges advertise the
           // same session with the same updatedAt, and the winner is the one
           // clients attach to. A re-registration keeps the first value seen.
-          startedAt:
-            prev?.startedAt ??
-            (typeof body.startedAt === "number" && Number.isFinite(body.startedAt)
-              ? body.startedAt
-              : Date.now()),
+          startedAt: reportedStart ?? (sameBridge ? prev.startedAt : Date.now()),
           workspace: typeof body.workspace === "string" ? body.workspace : "",
           sessions,
           lastSeen: Date.now(),
           origin: parseOrigin(body.origin),
           backendKind,
+          ...capability,
+          ...legacyPurgeLiveness(backendKind, capability.purgeLiveSessionIds, sessions),
+          ...(unsupported !== undefined &&
+            sameBridge &&
+            (capability.queuedPurgeBackendGeneration ?? 0) <= unsupported && {
+              unsupportedQueuedPurgeGeneration: unsupported,
+            }),
           // Incubation correlation (ADR-0016/0017); absent for hand-started
           // bridges. A re-registration (heartbeat) refreshes it — a bridge's
           // nonce never changes, so this is inert in practice.
           ...(typeof body.nonce === "string" && body.nonce ? { nonce: body.nonce } : {}),
-          ...(typeof body.tuiPid === "number" && Number.isInteger(body.tuiPid) && body.tuiPid > 1
-            ? { tuiPid: body.tuiPid }
-            : {}),
           // Code identity for the reuse staleness check
           // (bridgeRunsStaleCode). A
           // re-registration refreshes it: the value is frozen in the bridge's
@@ -3606,6 +2940,7 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
         instances.delete(id);
         idleSince = null; // re-arm the idle clock on membership change
       }
+      hubPurge.kick();
       // Self-upgrade: a bridge with a strictly NEWER VERSION just registered,
       // so this process is stale. Reply first (the bridge re-spawns the hub
       // from its own dist when it sees `restarting`), then exit.
@@ -3658,29 +2993,8 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
     pongResponsive.add(bridge);
     client.on("pong", () => pongResponsive.add(client));
     bridge.on("pong", () => pongResponsive.add(bridge));
-    // Desktop Presence (amendment to ADR-0016): watch the client's frames
-    // until the connection's `initialize` shows up (always the FIRST frame —
-    // see initializeClientName) and record whether this pair is the desktop
-    // client. Removed at the first decodable frame either way; teardown drops
-    // the pair, so presence ends with the connection.
-    const watchClientIdentity = (data: RawData, isBinary: boolean): void => {
-      if (isBinary) return; // ACP frames are text; the SDK drops binary ones
-      const name = initializeClientName(data);
-      if (name === undefined) return;
-      client.removeListener("message", watchClientIdentity);
-      if (name === DESKTOP_CLIENT_NAME) {
-        desktopPairs.add(pair);
-        // warn (not log): debug-only stderr is invisible under the detached
-        // daemon — the diary line is how presence is confirmed in production.
-        warn(
-          "hub: desktop client connected — new remote sessions incubate headless (Desktop Presence)",
-        );
-      }
-    };
-    client.on("message", watchClientIdentity);
     const teardown = (): void => {
       if (!proxyPairs.delete(pair)) return;
-      desktopPairs.delete(pair);
       client.close();
       bridge.close();
     };
@@ -3752,7 +3066,7 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
   // bridge re-spawns the hub on demand (see endpoint.ts).
   const idleCheck = setInterval(
     () => {
-      if (instances.size > 0 || proxyPairs.size > 0) {
+      if (instances.size > 0 || proxyPairs.size > 0 || hubPurge.hasWork) {
         idleSince = null;
         return;
       }
@@ -3774,6 +3088,7 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
   timers.push(idleCheck);
 
   async function close(): Promise<void> {
+    hubPurge.close();
     for (const t of timers) clearInterval(t);
     for (const { client, bridge } of proxyPairs) {
       client.terminate();
@@ -3799,7 +3114,12 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
       for (const handed of takeHubHandoff(bound)) {
         const sessions = validSessions(handed.sessions);
         if (!sessions) continue;
-        instances.set(handed.id, { ...handed, sessions, lastSeen: Date.now() });
+        instances.set(handed.id, {
+          ...handed,
+          sessions,
+          lastSeen: Date.now(),
+          ...legacyPurgeLiveness(handed.backendKind, handed.purgeLiveSessionIds, sessions),
+        });
         restored++;
       }
       // warn (not log): the daemon's stderr is null in production — the
@@ -3812,6 +3132,7 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
       // 4.5 s): pay for it here, where nobody is waiting, rather than on the
       // hub's first quota request.
       void antigravityUsageStats();
+      hubPurge.kick();
       resolve({ port: bound, close });
     });
   });

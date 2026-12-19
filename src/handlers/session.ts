@@ -22,7 +22,6 @@ import { RequestError } from "@agentclientprotocol/sdk/unstable";
 import { convertPromptContent, type NativePromptAttachment } from "./prompt-content.js";
 import { pendingWorkMeta } from "./pending-background-work.js";
 
-import { backendCapabilities } from "../backend/adapter.js";
 import type { ZcodeBackend } from "../backend/client.js";
 import { EventStreamListener, TurnMonitor } from "../backend/listener.js";
 import { disallowedToolList } from "../backend/resolve.js";
@@ -41,13 +40,11 @@ import {
   buildConfigOptions,
   buildInitialConfigOptions,
   defaultModelCandidates,
-  defaultModelRef,
   formatModelValue,
   isModelUsable,
   loadAllModels,
   modesFromResolution,
   modelRetired,
-  parseModelValue,
   pendingModes,
   planFromSettings,
   publishResolvedMode,
@@ -55,15 +52,9 @@ import {
   rememberModelChoice,
   resolveSessionMode,
   settingsFromResult,
-  usageWindowSize,
   type TrustedSessionSettings,
 } from "../config/options.js";
-import { currentModelCached, emitInitialUsage } from "../config/model-cache.js";
-import {
-  forceRefreshQuota,
-  scheduleQuotaDockBackstop,
-  startQuotaRefresher,
-} from "../quota/live.js";
+import { emitInitialUsage } from "../config/model-cache.js";
 import { warmStartPlanVerdict } from "../quota/startplan.js";
 import { warmTeamPlanVerdict } from "../config/team-plan-verdict.js";
 import { noteUserActivity, pushSettled, pushSourceLabel } from "../push/push.js";
@@ -93,7 +84,6 @@ import {
   recordMaterializedSession,
   rememberLazySession,
 } from "../lazy-sessions.js";
-import { refreshTerminalTabTitle } from "../terminal-title.js";
 import { isClosedSessionId } from "../closed-sessions.js";
 import {
   EventTranslator,
@@ -105,6 +95,7 @@ import {
   isTransientTurnError,
   ProjectionDiffer,
 } from "../translators/index.js";
+import { TURN_RATE_INTERVAL_MS, turnRate } from "../turn-rate.js";
 import { clientConnectionRoot, log, warn, zcodeHomeDir } from "../utils.js";
 import { cancelV2Background, parentOfChild, replayV1Subagents } from "../v2/background.js";
 import type { PendingTurn, TurnStartedInfo, ZcodeAcpServer } from "../server.js";
@@ -117,11 +108,12 @@ import {
   sendTextChunk,
   withReplayBatch,
 } from "./io.js";
-import type { FetchMessagesOptions, ReplaySlice } from "./replay.js";
+import type { FetchMessagesOptions, ReplayMeta, ReplaySlice } from "./replay.js";
 import {
   fetchMessages,
   fetchMessagesSinceAnchor,
   fullSlice,
+  historyReadFailed,
   readLoadIntent,
   readTailLimit,
   REPLY_READ_LIMIT,
@@ -140,6 +132,8 @@ import {
 import { handleServerRequests } from "./server-requests.js";
 import {
   emitV2State,
+  emitV2StateSafe,
+  noteV2LiveTurnRate,
   noteV2TurnClocks,
   noteV2TurnEnd,
   type V2Stop,
@@ -340,7 +334,7 @@ async function workflowFlag(
 /**
  * Per-session tool denylist (#340). The app-server command path parses
  * `--disallowed-tools` but never consumes it (upstream cli/src/run.ts hands
- * `toolDisallowlist` to the prompt/TUI paths only), so the merged
+ * `toolDisallowlist` to the prompt path only), so the merged
  * ZCODE_DISALLOWED_TOOLS + Cron* default list was silently dropped and every
  * "disallowed" tool still reached the model. session/create AND session/resume
  * take `toolDenylist` and project it onto `runtimeConfig.toolDisallowlist` — a
@@ -704,54 +698,6 @@ function toIso(ms: number | undefined): string | undefined {
   return new Date(ms).toISOString();
 }
 
-/** Env carrying the hub's boot-resume target (ADR-0017). */
-const BOOT_RESUME_ENV = "ZCODE_ACP_RESUME_SESSION";
-
-/**
- * Read and consume the boot-resume session id: the first `session/new` after
- * process start claims it, the env is deleted so later `session/new` calls
- * (the TUI's /new) create fresh sessions. Whitespace-only counts as unset.
- */
-export function consumeBootResumeTarget(): string | null {
-  const target = (process.env[BOOT_RESUME_ENV] ?? "").trim();
-  delete process.env[BOOT_RESUME_ENV];
-  return target || null;
-}
-
-/** Env marking a hub-incubated create TUI's pre-generated session bind. */
-const BOOT_CREATE_BIND_ENV = "ZCODE_ACP_BOOT_CREATE_SESSION";
-
-/**
- * Read and consume the hub's session-create binding: when the create flag is
- * set, the RESUME-env value is a hub-PRE-GENERATED placeholder id (not an
- * existing conversation) that the boot path MINTS lazily instead of loading.
- * Consumes both envs together (the resume path must not see them); returns
- * null unless the create flag is set.
- */
-function consumeBootCreateBind(): string | null {
-  const flag = process.env[BOOT_CREATE_BIND_ENV] ?? "";
-  delete process.env[BOOT_CREATE_BIND_ENV];
-  if (flag !== "1") return null;
-  const target = (process.env[BOOT_RESUME_ENV] ?? "").trim();
-  delete process.env[BOOT_RESUME_ENV];
-  return target || null;
-}
-
-/**
- * Banner-handshake trigger for a boot-resumed TUI (ADR-0017 follow-up).
- * Martty's welcome banner paints INSTEAD of the transcript and only dives
- * when text is submitted — so a boot-resumed TUI showed its replayed history
- * only after the user's first message. The hub therefore also incubates the
- * resume TUI with `DSH_TUI_AUTOPROMPT=<this string>`: martty auto-submits it
- * at boot (banner dives immediately, the text queues until the boot bind),
- * and the prompt path answers it with a one-line ack instead of a model
- * turn — scoped to the booting connection (see bootResumeTriggerConnection).
- * Plain text on purpose: a leading `/` would route through martty's
- * slash dispatch (whose gates run before agent capabilities are known) and
- * `!` would run a local shell command.
- */
-export const BOOT_RESUME_TRIGGER = "resume session";
-
 /**
  * `_meta.zcode` on the session/new response (#400): the provider metadata ACP
  * clients render a provider picker from, mirroring the `model` configOption's
@@ -772,14 +718,6 @@ function attachProviderMeta(resp: acp.NewSessionResponse): acp.NewSessionRespons
  * deferred to first use (`ensureRealSession`) so an editor startup that never
  * sends a message leaves no empty session in the backend or the App's task
  * index. The created session uses mode yolo (hardcoded).
- *
- * Exception — boot-resume interception (ADR-0017, amended by ADR-0020): when
- * the hub incubated this bridge for a specific conversation
- * (ZCODE_ACP_RESUME_SESSION), the TUI client's opening `session/new` is
- * served as a `session/load` of that id instead. The client adopts the
- * resumed conversation with zero client-side support. A failed load falls
- * back to a fresh session so the window still lands on a usable prompt
- * (the retired in-house REPL had the same fallback).
  */
 export async function newSession(
   server: ZcodeAcpServer,
@@ -789,143 +727,6 @@ export async function newSession(
   // Converted before anything below records state: a malformed MCP entry is
   // a -32602 and must leave no placeholder behind.
   const mcpServers = toWireMcpServers(params.mcpServers);
-  // Martty bookkeeping (ADR-0021): start the lazy refresher when THIS
-  // connection is martty. Identity is per-connection — recorded at the
-  // connection's own initialize (server.ts), never the sticky process flag,
-  // so a phone app's session/new must not become a quota-dock target.
-  if (
-    backendCapabilities(server.backendKind).quota &&
-    server.marttyConnectionRoots.has(clientConnectionRoot(client))
-  ) {
-    startQuotaRefresher(server);
-  }
-  // Hub session-create binding (remote create, ADR-0016): adopt the hub's
-  // pre-generated session id (see server.bootCreateBindSession) so the TUI
-  // window and the attaching phone share ONE session. Unlike the one-shot
-  // resume env below, the bind persists — each connection claims it on its
-  // FIRST session/new only (a later session/new, e.g. the TUI's /new, mints
-  // a fresh placeholder as usual).
-  if (server.bootCreateBindSession === null) {
-    const bound = consumeBootCreateBind();
-    if (bound) server.bootCreateBindSession = bound;
-  }
-  const bindRoot = clientConnectionRoot(client);
-  if (server.bootCreateBindSession !== null && !server.bootCreateBindClaimed.has(bindRoot)) {
-    server.bootCreateBindClaimed.add(bindRoot);
-    const bindSid = server.bootCreateBindSession;
-    // First claim MINTS the shared LAZY placeholder (no backend session until
-    // first use — an abandoned create window leaves nothing behind); later
-    // claims (the phone, sibling windows) adopt it as-is.
-    if (!server.pendingSessions.has(bindSid) && !server.resolveSid(bindSid)) {
-      const cwd = server.serveMode
-        ? process.cwd()
-        : (sanitizeClientCwd(params.cwd) ?? process.cwd());
-      server.pendingSessions.set(bindSid, { cwd, mcpServers });
-      server.sessionCwds.set(bindSid, cwd);
-      rememberSessionMcpServers(server, bindSid, mcpServers);
-      // Remote-created: discovery must advertise it in the ACTIVE list for
-      // as long as this bridge lives (a phone has no editor-side session
-      // storage of its own; the window closing ends the listing).
-      server.remoteCreatedSessions.add(bindSid);
-      rememberLazySession(bindSid, cwd);
-      server.titleEligibleSessions.add(bindSid);
-      refreshTerminalTabTitle(server, bindSid);
-      log(`session/new (create-bind) → ${bindSid} cwd=${cwd}`);
-    }
-    // Same banner handshake as boot-resume: the TUI's auto-submitted trigger
-    // (DSH_TUI_AUTOPROMPT) drops martty's welcome banner so the window shows
-    // the shared conversation instead of waiting for local input.
-    // Per-connection martty identity, NOT the sticky process flag: the phone
-    // claims this same bind below, and a sticky-gated arm re-pointed the
-    // handshake at the phone — the TUI's trigger then reached the model.
-    if (
-      backendCapabilities(server.backendKind).bootResumeHandshake &&
-      server.marttyConnectionRoots.has(bindRoot)
-    ) {
-      server.bootResumeTriggerConnection = bindRoot;
-    }
-    const modes = await pendingModes(server);
-    server.lastMode.set(bindSid, modes.currentModeId);
-    emitBootUsageUpdate(server, bindSid);
-    scheduleQuotaDockBackstop(server);
-    const cwd = server.sessionCwds.get(bindSid) ?? process.cwd();
-    const configOptions = await buildInitialConfigOptions(
-      server,
-      bindRoot,
-      await initialCatalogForNew(server, cwd),
-    );
-    const boundPending = server.pendingSessions.get(bindSid);
-    const boundModel = advertisedModelFrom(configOptions);
-    if (boundPending && boundModel) {
-      boundPending.advertisedModel = boundModel;
-      recordAdvertisedModel(bindSid, boundModel);
-    }
-    return attachProviderMeta({ sessionId: bindSid, modes, configOptions });
-  }
-  const bootResume = consumeBootResumeTarget();
-  if (bootResume) {
-    try {
-      // replayHistory:false — a PRE-response replay would arrive for a session
-      // id the client has not adopted yet and be dropped; the tail replay is
-      // deferred past the response instead (below).
-      const loaded = await loadSession(
-        server,
-        { sessionId: bootResume } as acp.LoadSessionRequest,
-        // Targeted (per-connection) delivery — a replay is the requesting
-        // client's rendering state; broadcast() would append the whole
-        // history to every OTHER attached client's transcript (the
-        // "replay disorder" bug). broadcast only as a fallback for a
-        // client-less hub bind.
-        client ?? server.clients.broadcast(),
-        { replayHistory: false },
-      );
-      log(`session/new: boot-resume → ${bootResume}`);
-      refreshTerminalTabTitle(server, bootResume);
-      // Deferred tail replay, same as the TUI's /resume (see resumeSession):
-      // once the session/new response is written the booting martty has
-      // adopted the returned session id, so post-response chunks can fold
-      // into its transcript. The chunks sit BEHIND martty's welcome banner
-      // until text is submitted — the DSH_TUI_AUTOPROMPT handshake armed
-      // below drops the banner for the user.
-      if (
-        backendCapabilities(server.backendKind).bootResumeHandshake &&
-        server.marttyConnectionRoots.has(clientConnectionRoot(client))
-      ) {
-        // Scope the handshake to THIS connection: a phone app attached to the
-        // same bridge may prompt during the boot window and must not disarm it.
-        // Per-connection martty identity, NOT the sticky process flag — an
-        // attaching phone's session/new can win the race for the env; it must
-        // neither arm for itself nor leave a wrong arm for the TUI's trigger.
-        server.bootResumeTriggerConnection = clientConnectionRoot(client);
-        // Targeted replay — the booting TUI's own connection, never broadcast
-        // (see the loadSession comment above).
-        const cx = client ?? server.clients.broadcast();
-        const zcodeSid = server.resolveSid(bootResume);
-        if (zcodeSid) {
-          setImmediate(() => {
-            replayResumeHistory(server, cx, bootResume, zcodeSid).catch((e) => {
-              warn(
-                `session/new boot-resume: TUI history replay failed (non-fatal): ` +
-                  `${e instanceof Error ? e.message : String(e)}`,
-              );
-            });
-          });
-        }
-      }
-      emitBootUsageUpdate(server, bootResume);
-      scheduleQuotaDockBackstop(server);
-      return attachProviderMeta({
-        sessionId: bootResume,
-        modes: loaded.modes,
-        configOptions: loaded.configOptions,
-      });
-    } catch (e) {
-      warn(
-        `session/new: boot-resume of ${bootResume} failed (` +
-          `${e instanceof Error ? e.message : String(e)}) — starting a fresh session`,
-      );
-    }
-  }
   // Creation is the one moment a client's cwd is trusted (the editor
   // declaring its worktree); "/" is still rejected as a degenerate root.
   // Serve mode (ADR-0014) is the exception: a headless bridge exists for ONE
@@ -948,7 +749,6 @@ export async function newSession(
   // Only freshly-created sessions are eligible for auto-title on first
   // end_turn; resumed/loaded sessions already have a title and must keep it.
   server.titleEligibleSessions.add(acpSid);
-  refreshTerminalTabTitle(server, acpSid);
   log(`session/new (lazy) → ${acpSid} cwd=${cwd}`);
   // Opening the project cancels its project-delete hide (ADR-0031 amendment):
   // a fully-invisible workspace revives at session/new — the CLI's /resume
@@ -978,8 +778,6 @@ export async function newSession(
   // representations with zero backend reads).
   const modes = await pendingModes(server);
   server.lastMode.set(acpSid, modes.currentModeId);
-  emitBootUsageUpdate(server, acpSid);
-  scheduleQuotaDockBackstop(server);
   const catalog = await initialCatalogForNew(server, cwd);
   const configOptions = await buildInitialConfigOptions(
     server,
@@ -993,61 +791,6 @@ export async function newSession(
     recordAdvertisedModel(acpSid, advertisedModel);
   }
   return attachProviderMeta({ sessionId: acpSid, modes, configOptions });
-}
-
-/**
- * Initial usage_update after a session/new binding (ADR-0021): martty only —
- * unlike emitInitialUsage this does NOT skip used=0, so the TUI's context
- * window (size at least) shows from the very first screen. Deferred past the
- * session/new response via setImmediate: a pre-response notification carries
- * a session id the client has not adopted yet and would be dropped.
- */
-function emitBootUsageUpdate(server: ZcodeAcpServer, acpSid: string): void {
-  if (!isMarttyClient(server)) return;
-  const cx = server.clients.broadcast();
-  setImmediate(() => {
-    void (async () => {
-      try {
-        const zcodeSid = server.resolveSid(acpSid);
-        let used = 0;
-        let backendSize: number | undefined;
-        if (zcodeSid) {
-          const backend = await server.ensureBackend();
-          const resp = await backend.request(
-            server.nextId(),
-            "session/read",
-            // messageLimit: only the projection is read; the cap keeps the
-            // backend from serializing the whole message array for it.
-            { sessionId: zcodeSid, messageLimit: 1 },
-            5000,
-          );
-          const proj = ((resp.result ?? {}) as { projection?: ZcodeProjection }).projection;
-          // Occupancy only (#228): never substitute totalTokenCount (lifetime
-          // consumption) for the meter — boot shows size first, used stays 0
-          // until the backend reports real occupancy.
-          used = proj?.contextUsed ?? 0;
-          backendSize = proj?.contextWindow;
-        }
-        const fallback = defaultModelRef();
-        let providerId = fallback.providerId;
-        let modelId = fallback.modelId;
-        if (zcodeSid) {
-          ({ providerId, modelId } = parseModelValue(await currentModelCached(server, zcodeSid)));
-        }
-        // The same context-window ladder as every other usage_update.
-        await sendSessionUpdate(cx, acpSid, {
-          sessionUpdate: "usage_update",
-          used,
-          size: usageWindowSize(providerId, modelId, backendSize),
-        });
-      } catch (e) {
-        log(
-          `session/new: boot usage_update failed (non-fatal): ` +
-            `${e instanceof Error ? e.message : String(e)}`,
-        );
-      }
-    })();
-  });
 }
 
 /**
@@ -1215,7 +958,7 @@ export async function ensureRealSession(
       // post-resume re-assert needs it to undo the backend's silent revert
       // to the workspace default (see reassertModelChoice).
       // Newer-wins (strictly) across EVERY alias of this backend session:
-      // another acpSid (editor + TUI/phone attach, or an adopted
+      // another acpSid (editor + remote attach, or an adopted
       // conversation) may hold a fresher choice, and a stale record must
       // not overwrite what this process already recovered or a live switch
       // recorded.
@@ -1389,6 +1132,7 @@ export async function ensureRealSession(
     // rejects level-bearing models without one).
     cacheModelAvailability(server, sid, result);
 
+    pending.materializedSid = sid;
     server.pendingSessions.delete(acpSid);
     server.registerSession(acpSid, sid);
     // The backend's record is the session-root authority (as on resume/load):
@@ -1516,6 +1260,17 @@ export async function ensureRealSession(
 
     return sid;
   })();
+  // The request that needed this session fails with the SDK's bare "Internal
+  // error" (the reason rides in `data.details`, which a client may not show),
+  // so nothing used to reach stderr: the last line before the failure — a
+  // best-effort sync's warning — read as the cause (#530). Once per failed
+  // create, however many callers await it; each still gets the rejection.
+  creating.catch((error: unknown) => {
+    warn(
+      `session ${acpSid}: cannot create the backend session — ` +
+        (error instanceof Error ? error.message : String(error)),
+    );
+  });
   pending.creating = creating;
   try {
     return await creating;
@@ -1530,9 +1285,11 @@ export async function ensureRealSession(
 export async function listSessions(
   server: ZcodeAcpServer,
   params: acp.ListSessionsRequest,
+  backendLimit?: number,
 ): Promise<acp.ListSessionsResponse> {
   const backend = await server.ensureBackend();
   const zcParams: Record<string, unknown> = {};
+  if (backendLimit !== undefined) zcParams.limit = backendLimit;
   // Serve mode (ADR-0014) pins the workspace: a remote client must not use a
   // client-supplied cwd to enumerate the machine's sessions in OTHER projects
   // (the backend scopes the listing to the workspace it is given).
@@ -1551,56 +1308,63 @@ export async function listSessions(
     title: s.title,
     updatedAt: toIso(s.updatedAt),
   }));
-  // Tombstone filter (upstream deleteTask semantics): sessions the user
-  // deleted or archived stay hidden from EVERY listing — ACP session/list,
-  // the /sessions history endpoint, martty's /resume picker. Silent
-  // best-effort: no index / read failure → list unfiltered.
+  // Tombstone filter & user-rename overlay (upstream deleteTask + rename
+  // semantics): sessions the user deleted or archived stay hidden from EVERY
+  // listing, a fully invisible workspace revives BEFORE the filter is read
+  // (ADR-0031 amendment + #376 probeGone), and durable `title_overridden`
+  // titles win over lagging backend titles ("改名被弹回").
+  //
+  // Single-open read path (`readListingTaskIndex`) avoids repeated SQLite
+  // open/close cycles on the common path; if a test suite partially mocks
+  // `../tasks-index.js` without that export (vitest factories throw on
+  // undefined exports), fall back to the individual exports so each partial
+  // mock still exercises its own surface without failing the listing.
+  const workspacePath = listCwd && listCwd !== "/" ? listCwd : undefined;
+  const probeGone = workspacePath
+    ? (ids: string[]) => server.probeGoneBackendSessions(ids)
+    : undefined;
+  let hidden: Set<string> | undefined;
+  let renamed: Map<string, string> | undefined;
+  let consolidated = false;
   try {
-    // Listing a workspace's sessions is itself "the project is open": a fully
-    // invisible (project-deleted) workspace revives BEFORE the filter is
-    // read — the CLI/editor /resume picker must never come back empty just
-    // because the remote App deleted the project (ADR-0031 amendment).
-    // AWAITED so this very listing sees the revived rows. Own catch: a
-    // partially mocked tasks-index (vitest factories throw on undefined
-    // exports) must only skip the revival, never the filter below.
-    if (listCwd && listCwd !== "/") {
-      try {
-        const { reviveTombstonesOnActivity } = await import("../tasks-index.js");
-        // probeGone (#376): before a mass revival, ids the backend can no
-        // longer serve (physically deleted upstream / soft-deleted) retire
-        // instead of resurrecting. The backend is alive in this scope (it just
-        // answered the listing); a probe failure answers empty → blind
-        // revival, the pre-#376 behavior.
-        await reviveTombstonesOnActivity({
-          workspacePath: listCwd,
-          probeGone: (ids) => server.probeGoneBackendSessions(ids),
-        });
-      } catch {
-        // revival unavailable — filter as-is.
-      }
+    const tasksIndex = await import("../tasks-index.js");
+    if (typeof tasksIndex.readListingTaskIndex === "function") {
+      consolidated = true;
+      ({ hidden, overriddenTitles: renamed } = await tasksIndex.readListingTaskIndex({
+        workspacePath,
+        probeGone,
+      }));
     }
-    const { hiddenTaskIds } = await import("../tasks-index.js");
-    const hidden = await hiddenTaskIds();
-    if (hidden.size > 0) sessions = sessions.filter((s) => !hidden.has(s.sessionId));
   } catch {
-    // tasks-index unavailable — show everything.
+    // Partial test mocks throw on reading an unmocked export; fall back below.
   }
-  // User renames are the title truth: the backend store can lag the v4
-  // renameSession command (an idle session cold-resumes first), so overlay
-  // the durable `title_overridden` titles — a rename must be visible in
-  // every read the moment it returns, or the client's next list pull flips
-  // the fresh title back to the stale one ("改名被弹回"). Own try (a partially
-  // mocked tasks-index must only skip the overlay, never fail the listing).
-  try {
-    const { overriddenTaskTitles } = await import("../tasks-index.js");
-    const renamed = await overriddenTaskTitles();
-    if (renamed.size > 0) {
-      sessions = sessions.map((s) =>
-        renamed.has(s.sessionId) ? { ...s, title: renamed.get(s.sessionId) } : s,
-      );
+  if (!consolidated) {
+    try {
+      if (workspacePath) {
+        try {
+          const { reviveTombstonesOnActivity } = await import("../tasks-index.js");
+          await reviveTombstonesOnActivity({ workspacePath, probeGone });
+        } catch {
+          // revival unavailable — filter as-is.
+        }
+      }
+      const { hiddenTaskIds } = await import("../tasks-index.js");
+      hidden = await hiddenTaskIds();
+    } catch {
+      // tasks-index unavailable — show everything.
     }
-  } catch {
-    // overlay unavailable — backend titles as-is.
+    try {
+      const { overriddenTaskTitles } = await import("../tasks-index.js");
+      renamed = await overriddenTaskTitles();
+    } catch {
+      // overlay unavailable — backend titles as-is.
+    }
+  }
+  if (hidden && hidden.size > 0) sessions = sessions.filter((s) => !hidden.has(s.sessionId));
+  if (renamed && renamed.size > 0) {
+    sessions = sessions.map((s) =>
+      renamed.has(s.sessionId) ? { ...s, title: renamed.get(s.sessionId) } : s,
+    );
   }
   log(`session/list → ${sessions.length} sessions`);
   return { sessions };
@@ -1638,7 +1402,6 @@ async function adoptStoredTitle(
   if (sibling !== undefined) {
     server.sessionTitles.set(acpSid, sibling);
     server.touchSessionSummary(acpSid, sibling);
-    refreshTerminalTabTitle(server, acpSid);
     return;
   }
   // Tier 2 — durable user rename: `title_overridden=1` in the App's
@@ -1652,7 +1415,6 @@ async function adoptStoredTitle(
       server.sessionTitles.set(acpSid, task.title);
       for (const sid of server.sessionAliases(acpSid)) server.titleUserSetBy.add(sid);
       server.touchSessionSummary(acpSid, task.title);
-      refreshTerminalTabTitle(server, acpSid);
       log(`adopted user-renamed title for ${acpSid.slice(0, 8)}: ${task.title}`);
       return;
     }
@@ -1679,7 +1441,6 @@ async function adoptStoredTitle(
     if (hit?.title) {
       server.sessionTitles.set(acpSid, hit.title);
       server.touchSessionSummary(acpSid, hit.title);
-      refreshTerminalTabTitle(server, acpSid);
       log(`adopted stored title for ${acpSid.slice(0, 8)}: ${hit.title}`);
     }
   } catch (e) {
@@ -1741,59 +1502,6 @@ async function resolveResumeTarget(
   // callers wrap raw-origin resume failures with an actionable message
   // instead of the backend's cryptic "session not found".
   return { zcodeSid: acpSid, alreadyLive: false, origin: "raw" };
-}
-
-/**
- * Tail size for the TUI resume replay. Bounded so a long store session does
- * not push thousands of chunk notifications into one window; turn-aligned
- * by sliceTail (a slice can run slightly past the limit to a turn start).
- */
-const MARTTY_RESUME_TAIL = 200;
-
-/**
- * How many of the tail's most recent turns keep their tool records in the
- * TUI replay. Multi-turn sessions hold hundreds of tool rows; even folded
- * (martty's default) they scroll the conversation out of the terminal —
- * older turns replay chat text only. Editors are unaffected (session/load
- * replays full fidelity).
- */
-const MARTTY_TOOL_TURN_WINDOW = 2;
-
-/** True when the connecting client is Martty, the bundled TUI frontend. */
-function isMarttyClient(server: ZcodeAcpServer): boolean {
-  // Sticky flag first: clientName is last-write-wins and a remote client's
-  // initialize can land between the TUI's initialize and its session/new.
-  return server.marttyClientSeen || (server.clientName ?? "").toLowerCase().includes("martty");
-}
-
-/**
- * Stream a resumed session's history to the TUI as chunk updates — the same
- * wire form session/load replays (chunks fold in Martty; complete-form
- * user/agent messages do not). Editors are unaffected: they replay through
- * session/load and would double-render a resume replay.
- */
-async function replayResumeHistory(
-  server: ZcodeAcpServer,
-  cx: acp.AgentContext,
-  acpSid: string,
-  zcodeSid: string,
-): Promise<void> {
-  // Guarded fetch (a resume flight settles the store, but a capped flight
-  // leaves hydration running — fetchMessagesForReplay re-settles then) INSIDE
-  // the batch: the guard must be held across the session/messages RPC.
-  // Fetched outside, a prompt landing in that window dispatches live turn
-  // updates through the lock-free fast path (enqueueSessionSend) and the TUI
-  // renders the new turn ABOVE the history that arrives afterwards.
-  await withReplayBatch(acpSid, async () => {
-    const messages = await fetchMessagesForReplay(server, zcodeSid);
-    if (messages.length === 0) return;
-    const slice = sliceTail(messages, MARTTY_RESUME_TAIL);
-    await replayMessages(cx, acpSid, slice.batch, { toolTurnWindow: MARTTY_TOOL_TURN_WINDOW });
-    log(
-      `session/resume: replayed ${slice.meta.replayedMessages} messages for the TUI` +
-        ` (tail ${MARTTY_RESUME_TAIL} of ${slice.meta.totalMessages} on record)`,
-    );
-  });
 }
 
 /**
@@ -1866,7 +1574,7 @@ export async function resumeSession(
   // Resolving a durable alias may restore its recorded cwd; read it afterward.
   let cwd = server.serveMode ? process.cwd() : authoritativeSessionCwd(server, acpSid);
 
-  // Same settle-before-read as loadSession (the TUI's deferred history replay
+  // Same settle-before-read as loadSession (the deferred history replay
   // fetches right after this returns; an active notification turn's final
   // text only persists at its completion).
   await waitForBackgroundTurnIdle(server, zcodeSid);
@@ -1935,28 +1643,9 @@ export async function resumeSession(
       snapshot: resumeResult as MaterializationSnapshot,
     });
   }
-  // Martty's /resume rides session/resume (no history by ACP design) and only
-  // folds updates addressed to a session id it has already adopted — i.e.
-  // delivered AFTER the resume response (pre-response updates are dropped;
-  // verified against martty 0.2.35). setImmediate lets the response write
-  // first: microtasks (the SDK's response send) drain before immediates.
-  if (isMarttyClient(server)) {
-    setImmediate(() => {
-      // The replay's fetch is marker-guarded (see fetchMessagesForReplay): a
-      // resume flight settles the store before this session/resume returned,
-      // and a capped flight leaves the marker for the replay to re-settle.
-      replayResumeHistory(server, cx, acpSid, zcodeSid).catch((e) => {
-        warn(
-          `session/resume: TUI history replay failed (non-fatal): ` +
-            `${e instanceof Error ? e.message : String(e)}`,
-        );
-      });
-    });
-  }
   // Initial usage_update so the editor shows the context bar immediately for a
   // resumed session (mirrors Python _on_session_resume → _emit_initial_usage).
   await emitInitialUsage(server, cx, acpSid, zcodeSid, getOrCreateDiffer(server, zcodeSid));
-  scheduleQuotaDockBackstop(server);
   if (server.clients.advertisesSubagents(cx)) {
     setImmediate(() => {
       void replayV1Subagents(server, acpSid, cx).catch((e: unknown) =>
@@ -2030,7 +1719,7 @@ export async function forkedSessionResponse(
 /**
  * `/resume` slash command: rebind the CURRENT ACP session (an editor thread)
  * to an existing backend session and replay its history into that thread —
- * the editor-side path for adopting a conversation started elsewhere (TUI /
+ * the editor-side path for adopting a conversation started elsewhere (remote /
  * App), complementing Zed's Import Threads (which needs a manual import
  * step). Only an EMPTY thread may adopt: a thread that already has a
  * conversation can neither merge nor replace history cleanly (the editor has
@@ -2162,11 +1851,7 @@ export async function resumeIntoSession(
     replayedHistory = history;
     if (history.length > 0) server.markSessionActive(acpSid);
     const slice = fullSlice(history);
-    await replayMessages(cx, acpSid, slice.batch, {
-      // TUI condensation (see MARTTY_TOOL_TURN_WINDOW) — an editor typing
-      // /resume keeps full-fidelity replay.
-      toolTurnWindow: isMarttyClient(server) ? MARTTY_TOOL_TURN_WINDOW : undefined,
-    });
+    await replayMessages(cx, acpSid, slice.batch);
     log(
       `/resume: replayed ${slice.meta.replayedMessages} messages into ${acpSid.slice(0, 8)}` +
         ` (total ${slice.meta.totalMessages})`,
@@ -2327,8 +2012,11 @@ export async function loadSession(
   server: ZcodeAcpServer,
   params: acp.LoadSessionRequest,
   cx: acp.AgentContext,
-  opts: { replayHistory?: boolean } = {},
-): Promise<acp.LoadSessionResponse> {
+  opts: {
+    /** Runs inside the replay batch. Send directly, never enqueue on its FIFO. */
+    onReplayComplete?: (meta: ReplayMeta) => Promise<void>;
+  } = {},
+): Promise<acp.LoadSessionResponse & { replayMeta: ReplayMeta }> {
   const acpSid = params.sessionId;
   if (!acpSid) throw new Error("sessionId required");
   const mcpServers = toWireMcpServers(params.mcpServers);
@@ -2461,6 +2149,7 @@ export async function loadSession(
       snapshot: resumeResult as MaterializationSnapshot,
     });
   }
+  const { onReplayComplete } = opts;
 
   // Goal-loop restart recovery (ADR-0022 §6): surface a recovery hint at most
   // once per bridge process per session — never auto-resume a spend-incurring
@@ -2468,7 +2157,7 @@ export async function loadSession(
   // attached mid-loop: no hint at all. Only a persisted "running" status
   // (running without a driver = the bridge died mid-loop) gets the
   // interrupted wording; user-visible paused states get a neutral line.
-  {
+  const sendGoalLoopLoadHint = async (): Promise<void> => {
     const { GoalLoopDriver, readGoalState } = await goalLoopModules();
     if (!GoalLoopDriver.live(server, zcodeSid) && !server.goalLoopLoadHints.has(zcodeSid)) {
       const prior = readGoalState(cwd, zcodeSid);
@@ -2483,7 +2172,18 @@ export async function loadSession(
         ).catch(() => undefined);
       }
     }
-  }
+  };
+  if (!onReplayComplete) await sendGoalLoopLoadHint();
+
+  // Include editor turns, backend-owned turns, and compaction in the state
+  // a re-attaching client restores. V1 still samples at response time.
+  const describeReplay = (slice: ReplaySlice): ReplayMeta => ({
+    ...slice.meta,
+    turnActive:
+      [...server.pendingTurns.values()].some((t) => t.zcodeSid === zcodeSid) ||
+      server.foreignActiveTurns.has(zcodeSid) ||
+      server.autoCompactInFlight.has(zcodeSid),
+  });
 
   // Named `history` — a local `messages` would shadow the i18n `messages()`
   // helper (TDZ crash from a catch block). A resume flight's SETTLED snapshot
@@ -2497,39 +2197,35 @@ export async function loadSession(
   // Hoisted for the buildSnapshot reuse below — the load just paid for this
   // history (settle poll included), the differ baseline must not pay again.
   let replayedHistory: ZcodeMessage[] | undefined;
-  let slice: ReplaySlice;
-  if (opts.replayHistory === false) {
-    // Boot-resume interception (session/new): the terminal TUI client does not
-    // render replayed updates (its transcript lives in its own local store)
-    // and blocks on the response until the replay finishes — so skip the
-    // dispatch. The differ baseline below still runs, so the next turn's
-    // completion diff does not re-emit the historical messages.
-    replayedHistory = settledHistory ?? (await fetchMessagesForReplay(server, zcodeSid));
-    // History on disk = real interaction (covers untitled sessions resumed from
-    // a previous bridge lifetime) — make the session discoverable remotely.
-    if (replayedHistory.length > 0 && !retiredForAuto) server.markSessionActive(acpSid);
-    slice = limit === null ? fullSlice(replayedHistory) : sliceTail(replayedHistory, limit);
+  // The whole fetch+replay runs INSIDE the batch (see replayResumeHistory): a
+  // prompt landing while the history RPC is in flight must queue behind the
+  // batch, not dispatch above the replayed history.
+  const slice: ReplaySlice = await withReplayBatch(acpSid, async () => {
+    const history = settledHistory ?? (await replayHistoryFor());
+    if (onReplayComplete && historyReadFailed(history)) {
+      throw new RequestError(-32603, "Unable to read session history for replay");
+    }
+    replayedHistory = history;
+    if (history.length > 0 && !retiredForAuto) server.markSessionActive(acpSid);
+    const batchSlice = limit === null ? fullSlice(history) : sliceTail(history, limit);
+    await replayMessages(cx, acpSid, batchSlice.batch);
+    // total M always logged: a first-entry total below the session's real size
+    // is the signature of a mid-hydration read (see fetchMessagesSettled).
     log(
-      `session/load: history replay skipped (boot-resume); ${slice.meta.totalMessages} messages on record`,
+      `session/load: replayed ${batchSlice.meta.replayedMessages} messages` +
+        ` (total ${batchSlice.meta.totalMessages}${limit === null ? "" : `, tail limit ${limit}`})`,
     );
-  } else {
-    // The whole fetch+replay runs INSIDE the batch (see replayResumeHistory):
-    // a prompt landing while the history RPC is in flight must queue behind
-    // the batch, not dispatch above the replayed history.
-    slice = await withReplayBatch(acpSid, async () => {
-      const history = settledHistory ?? (await replayHistoryFor());
-      replayedHistory = history;
-      if (history.length > 0 && !retiredForAuto) server.markSessionActive(acpSid);
-      const batchSlice = limit === null ? fullSlice(history) : sliceTail(history, limit);
-      await replayMessages(cx, acpSid, batchSlice.batch);
-      // total M always logged: a first-entry total below the session's real size
-      // is the signature of a mid-hydration read (see fetchMessagesSettled).
+    if (onReplayComplete) await onReplayComplete(describeReplay(batchSlice));
+    return batchSlice;
+  });
+
+  // This is a live notice, not a historical message from the replay.
+  if (onReplayComplete) {
+    await sendGoalLoopLoadHint().catch((e: unknown) =>
       log(
-        `session/load: replayed ${batchSlice.meta.replayedMessages} messages` +
-          ` (total ${batchSlice.meta.totalMessages}${limit === null ? "" : `, tail limit ${limit}`})`,
-      );
-      return batchSlice;
-    });
+        `session/load: goal recovery hint skipped (${e instanceof Error ? e.message : String(e)})`,
+      ),
+    );
   }
 
   // Replay the existing todo list as an initial plan so a loaded session shows
@@ -2559,25 +2255,15 @@ export async function loadSession(
   await emitInitialUsage(server, cx, acpSid, zcodeSid, getOrCreateDiffer(server, zcodeSid));
 
   const sessionOptions = await resumedSessionOptions(server, cx, acpSid, zcodeSid, modeSnapshot);
-  // A turn from a prior client may still be in flight (the bridge runs it to
-  // completion regardless of who prompted); flag it so re-attaching clients
-  // restore their running state. Editor-initiated turns land here too — as do
-  // foreign turns the BACKEND started on its own (background-subagent wake,
-  // subagent_message; tracked by the background listener).
-  const turnActive =
-    [...server.pendingTurns.values()].some((t) => t.zcodeSid === zcodeSid) ||
-    server.foreignActiveTurns.has(zcodeSid) ||
-    server.autoCompactInFlight.has(zcodeSid);
   const result = {
     ...sessionOptions,
     // Additive replay metadata — the anchor for load_earlier pagination.
-    replayMeta: { ...slice.meta, turnActive },
+    replayMeta: describeReplay(slice),
     // The auto-load retirement disclosure (see retiredForAuto above): tells
     // the reconnecting client the conversation was closed remotely so it can
     // retire the tab instead of re-attaching next wake.
     ...(retiredForAuto ? { _meta: { zcode: { sessionClosed: true } } } : {}),
   };
-  scheduleQuotaDockBackstop(server);
   if (server.clients.advertisesSubagents(cx)) {
     // Replay live subagents AFTER the load response resolves: during
     // pre-response replay, Zed strips `state` and `capabilities` from
@@ -2588,7 +2274,7 @@ export async function loadSession(
       );
     });
   }
-  return result as acp.LoadSessionResponse;
+  return result;
 }
 
 /**
@@ -2604,6 +2290,11 @@ export async function loadSession(
  * the window read as "it just stopped", any message typed there preempted
  * the continuation for real, and only the session/load replay later surfaced
  * the orphaned continuation bubble.
+ *
+ * A DECLINED ask continues the same way but on the same backend: nothing
+ * restarted, so that hand-off must not read as a turn ending — the frozen
+ * round publishes no idle/cancelled state while it waits for the chained
+ * round (ZcodeAcpServer.sandboxHandoffs).
  */
 /**
  * Per-prompt options beyond the V1 request (ADR-0039). Unset = the V1 face's
@@ -2619,8 +2310,12 @@ export interface PromptRunOptions {
    * (listener, baseline, attribution, cancel) is the same turn path.
    */
   v4Send?: V4PromptSend;
+  /** Keyed V2 prompts verify their session identity before materializing it. */
+  ensureSession?: () => Promise<string>;
   /** The v4 delivery outcome (a queued or guided input starts no turn here). */
   onDelivery?: (delivery: "started" | "queued" | "guided") => void;
+  /** This prompt was cancelled without a backend accepting its input. */
+  onCancelledBeforeSend?: () => void;
   /** Called once the turn's own `turn.started` passed the attribution gate. */
   onTurnStarted?: (started: TurnStartedInfo) => void;
 }
@@ -2637,7 +2332,15 @@ export async function prompt(
   // continuation loop below must NOT re-stamp (bridge-internal rounds are not
   // the user being at the desk).
   noteUserActivity(server);
-  let result = await runPrompt(server, params, cx, requestId, false, client, opts);
+  let result: acp.PromptResponse;
+  try {
+    result = await runPrompt(server, params, cx, requestId, undefined, client, opts);
+  } catch (e) {
+    // A round that queued a same-backend hand-off before it failed must not
+    // leave the session reading busy with no round left to clear it.
+    server.sandboxHandoffs.delete(server.resolveSid(params.sessionId) ?? params.sessionId);
+    throw e;
+  }
   // Sandbox-allow continuation chaining, BOUNDED: each batched restart
   // cancels the in-flight round and queues a continuation for prompt() to
   // consume. A LATER batch (the user approving a second popup seconds after
@@ -2647,10 +2350,14 @@ export async function prompt(
   // preempt, drain gate). Loop so each cancelled round adopts the newest
   // continuation; the bound keeps a pathological cycle from chaining
   // forever.
+  const zcodeSid = server.resolveSid(params.sessionId) ?? params.sessionId;
   for (let hop = 0; hop < 3; hop++) {
     const continuation = server.sandboxContinuations.get(params.sessionId);
     if (!continuation || result.stopReason !== "cancelled") break;
     server.sandboxContinuations.delete(params.sessionId);
+    // A declined ask continues on the SAME backend: nothing restarted, so no
+    // "restarted" status line — and the frozen round above never went idle.
+    const denied = server.sandboxHandoffs.has(zcodeSid);
     // Same request, fresh round: runPrompt re-enters the whole machinery
     // (ensureBackend respawns; ensureRealSession/subscribe-recovery reloads
     // the session into it). The user's preempt/ESC during the continuation
@@ -2661,7 +2368,7 @@ export async function prompt(
         { sessionId: params.sessionId, prompt: [{ type: "text", text: continuation }] },
         cx,
         `sandbox-cont-${randomUUID()}`,
-        true,
+        denied ? "denied" : "restarted",
         client,
         { face: opts.face, onTurnStarted: opts.onTurnStarted },
       );
@@ -2678,9 +2385,13 @@ export async function prompt(
       await sendTextChunk(
         cx,
         params.sessionId,
-        messages().sandboxContinuationFailed(err),
+        denied
+          ? messages().sandboxDeniedContinuationFailed(err)
+          : messages().sandboxContinuationFailed(err),
         randomUUID(),
       ).catch(() => undefined);
+      // The frozen round's END transition was withheld for this hand-off.
+      server.sandboxHandoffs.delete(zcodeSid);
       await emitSessionTurnState(server, params.sessionId, false, cx);
       // A leftover continuation for THIS cancelled round is now orphaned —
       // drop it rather than let a later cancelled prompt adopt it.
@@ -2694,8 +2405,16 @@ export async function prompt(
   // the finally deletes the pendingTurns entry) — leaving it would let an
   // unrelated cancelled prompt adopt it later.
   server.sandboxContinuations.delete(params.sessionId);
+  // A hand-off no round took (the loop's bound, or a round that ended another
+  // way) withheld its frozen round's END transition — publish it now.
+  if (server.sandboxHandoffs.delete(zcodeSid)) {
+    await emitSessionTurnState(server, params.sessionId, false, cx);
+  }
   return result;
 }
+
+/** Kind of a sandbox continuation round (see RunOneTurnOptions.continuationRound). */
+export type SandboxContinuationRound = "restarted" | "denied";
 
 /**
  * Options for {@link runOneTurn}: everything the round machinery needs that
@@ -2715,8 +2434,13 @@ export interface RunOneTurnOptions {
   /** Wire text for the backend send (slash-neutralized on the prompt path). */
   sendText: string;
   attachments?: NativePromptAttachment[];
-  /** Sandbox allow-restart continuation round (emits the resumed status line). */
-  continuationRound?: boolean;
+  /**
+   * A sandbox continuation round — prompt() re-enters runPrompt after a frozen
+   * round unwound. `restarted`: the user allowed a grant and the backend was
+   * respawned under the widened profile (emits the resumed status line).
+   * `denied`: the user declined and the round runs on the SAME backend.
+   */
+  continuationRound?: SandboxContinuationRound;
   /** Run the env-gated maybeAutoCompact after an end_turn. Default true. */
   autoCompact?: boolean;
   /** V2: submit through v4 `sendText` (held queue) instead of legacy `session/send`. */
@@ -2764,6 +2488,19 @@ export async function runOneTurn(
   // The turn's LLM-only clock (generation rate denominator), lifted from the
   // published `_meta.zcode.usage.llmMs` — same value every consumer sees.
   let lastLlmMs: number | undefined;
+  // Report "running" only while no other turn for the session took over
+  // (preempt): the preempting turn's own running:true must survive. A
+  // foreign turn (background-subagent wake / subagent_message — tracked in
+  // server.foreignActiveTurns) that started mid-loop also keeps the flag
+  // up: an END transition must not clear a turn it doesn't own. Shared by
+  // the subscribe-failure catch and the finally so the two cannot drift.
+  const sessionStillBusy = (): boolean =>
+    [...server.pendingTurns.values()].some((t) => t.zcodeSid === zcodeSid) ||
+    server.foreignActiveTurns.has(zcodeSid) ||
+    // A declined sandbox ask hands off to a same-backend continuation: this
+    // round's END transition is that continuation's to send (it never went
+    // idle from the client's side).
+    server.sandboxHandoffs.has(zcodeSid);
 
   let listener = new EventStreamListener(backend, zcodeSid);
   let monitor = new TurnMonitor(backend, zcodeSid, () => server.nextId());
@@ -2823,7 +2560,11 @@ export async function runOneTurn(
     server.markBackendLoaded(acpSid);
   } catch (e) {
     server.pendingTurns.delete(requestId);
-    await emitTurnState(false);
+    // Same stillBusy rule as the finally below: a second turn for the session
+    // (it registered and preempted this one during the pre-subscribe fetch)
+    // or a foreign turn must keep the running indicator up — a bare false
+    // here broadcast a fake END transition over a live successor turn.
+    await emitTurnState(sessionStillBusy());
     throw e;
   }
   // subscribe() requests includeSnapshot:false (it only needs the eventSeq
@@ -3149,7 +2890,9 @@ export async function runOneTurn(
       // bare thinking block with no context. Announce the resumed turn at
       // send-accept so every phase of the allow→restart→continue flow is
       // visibly accounted for (the allow-time hint covers the restart start).
-      if (opts.continuationRound) {
+      // A declined ask continues on the same backend: nothing restarted, so
+      // the line would be false.
+      if (opts.continuationRound === "restarted") {
         await sendTextChunk(cx, acpSid, messages().sandboxResumedStatus, randomUUID());
       }
 
@@ -3423,19 +3166,10 @@ export async function runOneTurn(
     if (residentBackend && residentBackend === server.backend && !residentBackend.isDead) {
       server.markBackendLoaded(acpSid);
     }
-    // Turn end = quota refresh point (ADR-0021): usage moved, the dock should
-    // catch up immediately instead of waiting for the 60s interval.
-    void forceRefreshQuota();
     // Report "running" only while no other turn for the session took over
-    // (preempt): the preempting turn's own running:true must survive. A
-    // foreign turn (background-subagent wake / subagent_message — tracked in
-    // server.foreignActiveTurns) that started mid-loop also keeps the flag
-    // up: this END transition must not clear a turn it doesn't own. The
-    // usage extras ride along only when the turn reported usage — a bare
-    // end keeps the exact pre-extras payload shape.
-    const stillBusy =
-      [...server.pendingTurns.values()].some((t) => t.zcodeSid === zcodeSid) ||
-      server.foreignActiveTurns.has(zcodeSid);
+    // (see sessionStillBusy). The usage extras ride along only when the turn
+    // reported usage — a bare end keeps the exact pre-extras payload shape.
+    const stillBusy = sessionStillBusy();
     // The idle snapshot keeps the last turn's readouts: a turn that reported
     // no usage (a cancel) clears the clocks instead of leaving its
     // predecessor's on the next snapshot.
@@ -3477,10 +3211,14 @@ export async function runOneTurn(
     // armed detached compaction (including a below-threshold check) before
     // nudging the queue or offering idle suggestions: otherwise the nudge races
     // `autoCompactInFlight` and promotes the queued prompt during compaction.
+    // A cancelled turn bypasses the tracker-phase guard: the stop pair already
+    // killed the generation, but upstream publishes no phase change for a
+    // stop-terminated turn, so the guard would skip the nudge forever and the
+    // queued item would strand (observed live 2026-12-11).
     if (turn.face === "v2" && !stillBusy) {
       void (compaction ?? Promise.resolve())
         .then(async () => {
-          await nudgeV4QueueDrain(server, zcodeSid);
+          await nudgeV4QueueDrain(server, zcodeSid, { ignoreForeground: turn.cancelled });
           await offerPromptSuggestions(server, acpSid);
         })
         .catch(() => undefined);
@@ -3494,7 +3232,7 @@ async function runPrompt(
   params: acp.PromptRequest,
   cx: acp.AgentContext,
   requestId: number | string,
-  continuationRound = false,
+  continuationRound: SandboxContinuationRound | undefined = undefined,
   client?: acp.AgentContext,
   opts: PromptRunOptions = {},
 ): Promise<acp.PromptResponse> {
@@ -3513,10 +3251,9 @@ async function runPrompt(
   );
   // Staged attachments (file-kind) are referenced by nothing until the turn
   // commits. Every path below that abandons the prompt BEFORE the send —
-  // boot-resume ack, slash interception, a thrown gate (evicted session,
-  // listener re-arm), goal-loop rejection, compact-busy — must unlink them or
-  // they orphan in ~/.zcode/v2/acp-attachments, which has no GC (found in
-  // review of #315).
+  // slash interception, a thrown gate (evicted session, listener re-arm),
+  // goal-loop rejection, compact-busy — must unlink them or they orphan in
+  // ~/.zcode/v2/acp-attachments, which has no GC (found in review of #315).
   let stagedDiscarded = false;
   const discardStagedFiles = (): void => {
     if (stagedDiscarded) return;
@@ -3526,53 +3263,6 @@ async function runPrompt(
     }
   };
 
-  // Boot-resume banner handshake (see BOOT_RESUME_TRIGGER): martty queues the
-  // auto-submitted trigger until its boot bind, so it arrives as the FIRST
-  // prompt OF THAT CONNECTION — ack with one chunk and end the turn without
-  // touching the backend. Scoped to the arming connection's identity: a
-  // phone app attached to the same bridge may prompt inside the boot window
-  // and must neither spend nor disarm the handshake (observed live: its
-  // prompt raced ahead and the trigger leaked to the model). The same
-  // connection submitting anything else first means the auto-submit was
-  // lost — disarm so the trigger text typed manually later stays a normal
-  // prompt.
-  const promptRoot = clientConnectionRoot(client);
-  const ackBootResumeTrigger = async (): Promise<acp.PromptResponse> => {
-    discardStagedFiles();
-    await sendTextChunk(cx, params.sessionId, messages().bootResumeAck, randomUUID());
-    log("session/prompt: boot-resume banner handshake acknowledged");
-    await emitSessionTurnState(server, params.sessionId, false, cx);
-    return { stopReason: "end_turn" };
-  };
-  if (
-    server.bootResumeTriggerConnection !== null &&
-    promptRoot === server.bootResumeTriggerConnection
-  ) {
-    server.bootResumeTriggerConnection = null;
-    if (text === BOOT_RESUME_TRIGGER) {
-      return await ackBootResumeTrigger();
-    }
-  } else if (
-    // Unarmed fallback: the boot-resume env was consumed by a NON-martty
-    // first session/new (an attaching phone can win the race against the
-    // TUI's boot), so no arm exists for the TUI — its auto-submitted trigger
-    // still needs the ack or it reaches the model (observed from the mobile
-    // app, 2026-09-23). A MARTTY connection's first prompt matching the
-    // trigger verbatim is that handshake; a phone typing the same words is
-    // real input (marttyConnectionRoots does not contain it) and goes to the
-    // model as typed.
-    backendCapabilities(server.backendKind).bootResumeHandshake &&
-    server.bootResumeTriggerConnection === null &&
-    text === BOOT_RESUME_TRIGGER &&
-    server.marttyConnectionRoots.has(promptRoot) &&
-    !server.connectionPromptSeen.has(promptRoot)
-  ) {
-    return await ackBootResumeTrigger();
-  }
-  // First-prompt bookkeeping for the unarmed fallback above: only a martty
-  // connection's FIRST prompt is a handshake candidate.
-  if (promptRoot !== undefined) server.connectionPromptSeen.add(promptRoot);
-
   // Materialize a lazy session/new placeholder on first use. Placed after the
   // empty-prompt check so an invalid request doesn't create a backend session.
   // A failure here (evicted session, dead backend) abandons the prompt before
@@ -3580,7 +3270,7 @@ async function runPrompt(
   let zcodeSid: string;
   const wasPending = !server.resolveSid(params.sessionId);
   try {
-    zcodeSid = await ensureRealSession(server, params.sessionId);
+    zcodeSid = await (opts.ensureSession?.() ?? ensureRealSession(server, params.sessionId));
     if (wasPending) {
       const { emitConfigOptionUpdate } = await import("../config/options.js");
       await emitConfigOptionUpdate(server, cx, params.sessionId, zcodeSid, "model").catch(
@@ -3704,6 +3394,9 @@ async function runPrompt(
       return;
     }
     server.pendingTurns.set(requestId, turn);
+    // A declined sandbox ask read busy from its frozen round's unwind until
+    // HERE: from this registration the continuation turn carries the session.
+    server.sandboxHandoffs.delete(zcodeSid);
     preempted = preemptInFlightTurn(server, zcodeSid, requestId);
   });
   if (parked) return parked;
@@ -3747,7 +3440,6 @@ async function runPrompt(
         ?.slice(0, 80) ?? text.slice(0, 80);
     server.sessionTitles.set(params.sessionId, title);
     server.touchSessionSummary(params.sessionId, title);
-    refreshTerminalTabTitle(server, params.sessionId);
     // The App's row title comes from the backend's authoritative
     // `sessions-index` summary (first_input right away, the LLM title later) —
     // no editor-side title write here.
@@ -3787,10 +3479,16 @@ async function runPrompt(
       continuationRound,
       ...(opts.v4Send ? { v4Send: opts.v4Send, onDelivery: opts.onDelivery } : {}),
     });
+    if (result.stopReason === "cancelled" && !turn.sendAccepted) {
+      opts.onCancelledBeforeSend?.();
+    }
     // A queued or guided input started no turn: nothing settled, no push.
     const delivery = (result._meta as { zcode?: { delivery?: unknown } } | undefined)?.zcode
       ?.delivery;
     if (delivery === "queued" || delivery === "guided") return result;
+    // A round unwinding into a same-backend sandbox hand-off is no settle: the
+    // continuation round pushes when the turn really ends.
+    if (server.sandboxHandoffs.has(zcodeSid)) return result;
     // A turn that ended by degrading after a failure resolves end_turn too —
     // report it as the failure it was (see DEGRADED_AFTER_FAILURE).
     const degradedDetail = (result as DegradedPromptResponse)[DEGRADED_AFTER_FAILURE];
@@ -3836,17 +3534,6 @@ export async function setConfigOptionHandler(
 ): Promise<acp.SetSessionConfigOptionResponse> {
   if (typeof params.value !== "string") {
     throw new Error(`unsupported config value type: ${String(params.value)}`);
-  }
-  // The `quota` option (ADR-0021) is a read-only display channel for the TUI
-  // dock — setting it is a no-op that returns the current options unchanged.
-  if (params.configId === "quota") {
-    return {
-      configOptions: await buildConfigOptions(
-        server,
-        server.resolveSid(params.sessionId) ?? null,
-        clientConnectionRoot(cx),
-      ),
-    };
   }
   // Materialize a lazy session/new placeholder on first use.
   const zcodeSid = await ensureRealSession(server, params.sessionId);
@@ -4724,11 +4411,11 @@ export function cacheModelAvailability(
  * Single-flight per backend session id (server.resumeInFlight), and the
  * flight covers resume RPC + hydration settle TOGETHER: a concurrent caller
  * for the SAME session (the ADR-0017 first-entry race — the App's
- * session/load racing the TUI's boot-resume) joins the in-flight flight
+ * session/load racing a resume flight) joins the in-flight flight
  * instead of sending its own resume, AND its later history read observes the
  * settled store — a joiner that only awaited the RPC could still read a
  * mid-hydration prefix, and the joiner is the client that actually renders
- * the history (the TUI boot path replays nothing). Joiners await the same
+ * the history (the history-skipping load path replays nothing). Joiners await the same
  * promise (a failed flight fails them too) and share the performer's
  * outcome — including the backend-authoritative workspace, so a joiner never
  * overwrites the performer's corrected session root with its own stale cwd.
@@ -4893,6 +4580,10 @@ export async function fetchMessagesSettled(
   for (;;) {
     await new Promise((r) => setTimeout(r, RESUME_SETTLE_GAP_MS));
     const next = await fetchMessages(server, zcodeSid);
+    // Equal empty snapshots differ in provenance: retain a real empty read
+    // rather than the placeholder array returned for a failed RPC.
+    if (next.length === 0 && historyReadFailed(messages) && !historyReadFailed(next))
+      messages = next;
     // Shrinking should not happen; never trade down either way.
     if (next.length <= messages.length) {
       // A failed read comes back EMPTY (fetchMessages swallows errors) — never
@@ -5111,7 +4802,7 @@ export function getOrCreateDiffer(server: ZcodeAcpServer, zcodeSid: string): Pro
  * read+write tokens (verified live 2026-09-18: totalTokens == inputTokens +
  * outputTokens on a real turn.completed frame). ACP's de-facto convention —
  * claude-agent-acp passthrough and DeepSeek's dsh-token-meter four-bucket
- * model alike — reports inputTokens EXCLUDING cache, and clients (martty's
+ * model alike — reports inputTokens EXCLUDING cache, and clients (e.g.
  * stats-view, Zed) compute cache hit rate as cachedRead / (input + cachedRead
  * + cachedWrite). Forwarding the inclusive number double-counts the cache in
  * their denominator, so normalize: inputTokens here is cache-exclusive,
@@ -5141,10 +4832,11 @@ export function toAcpTurnUsage(u: Record<string, unknown> | null): acp.Usage | u
  * zeros). Spec fields carry the standard counters; backend extras (source,
  * modelRequestCount, web request counts) ride in `_meta.zcode.usage` per the
  * bridge's extension policy, plus `rawInputTokens` whenever normalization
- * changed it (reconciliation/diagnostics) and `llmMs` — the bridge-measured
+ * changed it (reconciliation/diagnostics), `llmMs` — the bridge-measured
  * LLM-only turn clock (wall time minus the union of tool-execution windows,
- * summed across a held-prompt chain) that clients divide outputTokens by for
- * a generation rate (ADR-0037).
+ * summed across a held-prompt chain) — and `tps`, the turn rate the bridge
+ * computes off it: the clients display that figure, they no longer divide for
+ * themselves (ADR-0037 and its 2026-12-11 amendment).
  */
 export function turnResult(
   translator: EventTranslator,
@@ -5163,6 +4855,11 @@ export function turnResult(
   ]) {
     if (raw[k] !== undefined) extras[k] = raw[k];
   }
+  const tps = turnRate(
+    usage.outputTokens,
+    typeof raw["llmMs"] === "number" ? raw["llmMs"] : undefined,
+  );
+  if (tps !== undefined) extras.tps = tps;
   if (typeof raw["inputTokens"] === "number" && raw["inputTokens"] !== usage.inputTokens) {
     extras.rawInputTokens = raw["inputTokens"];
   }
@@ -5197,6 +4894,18 @@ export function setHeldPromptHeartbeatMsForTests(ms: number | null): void {
 }
 
 /**
+ * Live turn rate cadence (ADR-0037, 2026-12-11 amendment). Module-level so
+ * tests can shorten it — none can wait 5 s for a reading. Test-only mutation
+ * via {@link setTurnRateIntervalMsForTests}.
+ */
+let turnRateIntervalMs = TURN_RATE_INTERVAL_MS;
+
+/** @internal Test seam — hermetic live-rate cadence without fake timers. */
+export function setTurnRateIntervalMsForTests(ms: number | null): void {
+  turnRateIntervalMs = ms ?? TURN_RATE_INTERVAL_MS;
+}
+
+/**
  * Event-driven turn loop: translate zcode events via EventTranslator and
  * dispatch each internal event to the ACP client. No-progress timeout is 120s
  * (refreshed by any event). Cancel is honoured on each iteration.
@@ -5228,6 +4937,9 @@ export async function runEventTurn(
     return turnResult(translator, "cancelled");
   };
   differ.resetTurn();
+  // This turn's own messages are residue for the next one until its
+  // completion diff baselines them (ProjectionDiffer.residue).
+  differ.residue = true;
   const NO_PROGRESS_MS = 120_000;
   // Stall termination policy. Two candidate liveness signals were verified
   // against the Aug-28 app-server and both are unusable for kill decisions:
@@ -5255,6 +4967,7 @@ export async function runEventTurn(
   let nextNoProgressDecisionAt = lastProtocolProgressAt + NO_PROGRESS_MS;
   let lastWatermarkAdvanceAt = Date.now();
   let lastUpstreamProgressAt = Date.now();
+  let nextTurnRateAt = lastUpstreamProgressAt + turnRateIntervalMs;
   let watermark: string | null = null;
   let pendingWatermarkProgress: ZcodeProjection | null = null;
   const noteWatermark = (proj: ZcodeProjection | null): void => {
@@ -5467,7 +5180,7 @@ export async function runEventTurn(
   const recoverLostTerminalTurn = async (): Promise<acp.PromptResponse> => {
     if (!emittedText) {
       const reply = await fetchLastReply(server, turn.zcodeSid, differ);
-      if (reply) {
+      if (reply && !isReplyAlreadyLiveDelivered(differ, reply)) {
         registerFetchedReply(translator, differ, reply);
         await sendTextChunk(cx, acpSid, reply.text, chunkMsgId);
       } else if (!emittedOutput) {
@@ -5481,6 +5194,19 @@ export async function runEventTurn(
   };
 
   while (true) {
+    if (!turn.holding && !turn.cancelled && Date.now() >= nextTurnRateAt) {
+      // Live turn rate (ADR-0037, 2026-12-11 amendment): the turn's rate so
+      // far, to the V2 holders on a running snapshot. No timer of its own —
+      // this loop's 500 ms poll is the clock. Not while an ask is open: this
+      // face's clock keeps a question's wait (only the relay's subtracts it),
+      // and a rate falling while the user thinks reads as the model slowing.
+      nextTurnRateAt = Date.now() + turnRateIntervalMs;
+      const tps = server.hasOpenAsk(acpSid) ? null : translator.liveTurnRate();
+      if (tps != null) {
+        noteV2LiveTurnRate(server, acpSid, tps);
+        emitV2StateSafe(server, acpSid);
+      }
+    }
     if (turn.holding) {
       // HELD PROMPT: the last backend turn finished; the prompt stays open
       // for outstanding subagent work. No no-progress/stall decision may
@@ -5588,7 +5314,7 @@ export async function runEventTurn(
             return turnResult(translator, "end_turn");
           } else {
             const reply = await fetchLastReply(server, turn.zcodeSid, differ);
-            if (reply) {
+            if (reply && !isReplyAlreadyLiveDelivered(differ, reply)) {
               registerFetchedReply(translator, differ, reply);
               await sendTextChunk(cx, acpSid, reply.text, chunkMsgId);
               turn.stallRecovered = true;
@@ -5904,11 +5630,15 @@ export async function runEventTurn(
     }
     for (const iev of internalEvents) {
       if (iev.kind === "TextDelta" || iev.kind === "ReasoningDelta") emittedText = true;
+      // A text delta the session's BackgroundTaskListener already forwarded
+      // reached the clients from there, and sits on the differ's live ledger
+      // (forwardText noted it): dispatching it here too renders it twice.
+      const forwarded = iev.kind === "TextDelta" && bgTasks?.forwardedDelta(ev) === true;
       // Track live-delivered content per kind so the turn-completion replay
       // can content-suppress a journal copy even when the two id systems
       // failed to meet (see the completion loop below).
       if (iev.kind === "TextDelta") {
-        differ.noteLiveTextDelta("text", iev.text, iev.messageId);
+        if (!forwarded) differ.noteLiveTextDelta("text", iev.text, iev.messageId);
       } else if (iev.kind === "ReasoningDelta") {
         differ.noteLiveTextDelta("reasoning", iev.text, iev.messageId);
       }
@@ -5917,6 +5647,7 @@ export async function runEventTurn(
       // UsageDelta for the same value (the differ's lastUsage baseline is
       // otherwise only set by its own diff / emitInitialUsage).
       if (iev.kind === "UsageDelta") differ.setLastUsage(iev.used);
+      if (forwarded) continue;
       await dispatchEvent(server, cx, acpSid, iev, chunkMsgId);
     }
 
@@ -6083,7 +5814,7 @@ export async function runEventTurn(
       // Fallback: if no text streamed, surface the last assistant reply.
       if (!emittedText) {
         const reply = await fetchLastReply(server, turn.zcodeSid, differ);
-        if (reply) {
+        if (reply && !isReplyAlreadyLiveDelivered(differ, reply)) {
           registerFetchedReply(translator, differ, reply);
           await sendTextChunk(cx, acpSid, reply.text, chunkMsgId);
         }
@@ -6162,6 +5893,13 @@ export async function runEventTurn(
       // afterMessageId: anchor) cannot replay them — the same re-baseline
       // the send-accept path performs across turns.
       differ.markSeen(snapshot.messages ?? []);
+      // A failed read leaves the residue flagged: the next entry baselines it.
+      if (!historyReadFailed(snapshot.messages ?? [])) differ.residue = false;
+      // The store now covers everything this window delivered, so the
+      // live-delivery record can retire — clearing it here (not at the next
+      // turn's entry) is what keeps a cancelled predecessor's late-persisted
+      // row suppressed until exactly this point.
+      differ.resetLiveDelivery();
       if (bgTasks?.subagentWorkOutstanding()) {
         // HOLD: subagent-kind background work is outstanding — keep
         // session/prompt open for the backend's follow-up turn. Per-chain
@@ -6244,6 +5982,23 @@ function registerFetchedReply(
 ): void {
   if (reply.messageId) translator.deliveredMessageIds.add(reply.messageId);
   differ.noteLiveTextDelta("text", reply.text, reply.messageId ?? undefined);
+}
+
+/**
+ * Whether a fetchLastReply candidate is a reply the client ALREADY received —
+ * typically a CANCELLED turn's row: the backend persists it only after the
+ * stop settles, so the cancelled loop never marked it seen (no completion diff
+ * runs on a cancel), and `hasSeenMessage` cannot skip it. Sending it here would
+ * re-display a reply the user watched being interrupted (observed live
+ * 2026-12-11 behind the queued-after-cancel drain). Id first, then content —
+ * same order as the completion replay's belt.
+ */
+function isReplyAlreadyLiveDelivered(
+  differ: ProjectionDiffer,
+  reply: { text: string; messageId: string | null },
+): boolean {
+  if (reply.messageId && differ.liveTextMessageIds.has(reply.messageId)) return true;
+  return isContentLiveDelivered(differ.liveTextDelivered, reply.text);
 }
 
 /**

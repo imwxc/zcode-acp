@@ -22,10 +22,11 @@ import type * as acp from "@agentclientprotocol/sdk/unstable";
 import { EventStreamListener, TurnMonitor } from "../backend/listener.js";
 import type { ZcodeEvent } from "../backend/types.js";
 import { emitSessionTurnState, reportInsertedUserMessage } from "../handlers/io.js";
+import { fetchMessagesSinceAnchor, historyReadFailed, TURN_READ } from "../handlers/replay.js";
 import { messages } from "../i18n.js";
 import { pushSettled, pushSourceLabel } from "../push/push.js";
-import { forceRefreshQuota } from "../quota/live.js";
 import type { PendingTurn, ZcodeAcpServer } from "../server.js";
+import type { ProjectionDiffer } from "../translators/index.js";
 import { log, warn } from "../utils.js";
 import { nudgeV4QueueDrain } from "./queue.js";
 import { emitV2, noteV2TurnClocks, noteV2TurnEnd } from "./state.js";
@@ -160,6 +161,7 @@ export async function runOrphanTurn(
     log(`  [v2] adopted backend turn ${started.turnId?.slice(-8) ?? "?"} into the full turn path`);
     // The loop is registered, so the transition reads `running` on both faces.
     await emitSessionTurnState(server, acpSid, true);
+    await baselineResidue(server, zcodeSid, differ, started);
     for (;;) {
       enteredLoop = true;
       const result = await runEventTurn(
@@ -220,7 +222,6 @@ export async function runOrphanTurn(
     if (backend && listener) backend.unregisterEventListener(zcodeSid, listener);
     server.pendingTurns.delete(requestId);
     if (!server.wasDiscoveryRetiredSince(acpSid, startedAt)) server.markSessionActive(acpSid);
-    void forceRefreshQuota();
     const stillBusy =
       [...server.pendingTurns.values()].some((t) => t.zcodeSid === zcodeSid) ||
       server.foreignActiveTurns.has(zcodeSid);
@@ -272,14 +273,58 @@ export async function runOrphanTurn(
       // Wait for any armed detached compaction (including a below-threshold
       // check) before nudging the v4 queue or offering idle suggestions: an
       // unchained nudge races autoCompactInFlight and promotes the queued turn
-      // while compaction is still active.
+      // while compaction is still active. A stop-terminated backend turn
+      // bypasses the tracker-phase guard — upstream publishes no phase change
+      // for it, so the guard would strand the queued item (observed live
+      // 2026-12-11).
       void (compaction ?? Promise.resolve())
         .then(async () => {
-          await nudgeV4QueueDrain(server, zcodeSid);
+          await nudgeV4QueueDrain(server, zcodeSid, {
+            ignoreForeground: stopReason === "cancelled",
+          });
           await offerPromptSuggestions(server, acpSid);
         })
         .catch(() => undefined);
     }
   }
   log(`  [v2] backend turn chain ended (${stopReason})`);
+}
+
+/**
+ * Baseline the residue a turn that skipped its completion diff left after the
+ * differ's anchor (`ProjectionDiffer.residue`). Without it this turn's own
+ * completion diff reads that window too and replays the stopped turn's reply
+ * under its own — observed live 2026-12-11: the next prompt was queued behind
+ * a running one, ESC ended that one, and the queued turn re-sent its last
+ * message when it finished.
+ *
+ * This turn has already started, so the baseline stops before the turn's OWN
+ * messages (its input message, or an assistant message parented to it — the
+ * wire's `parentMessageId`): the completion diff still reads that window for
+ * text that never reached the live stream. A start that names no message id
+ * (a rewind replacement) cannot be told from the residue, so nothing is
+ * baselined for it. A failed read leaves the residue flagged.
+ */
+async function baselineResidue(
+  server: ZcodeAcpServer,
+  zcodeSid: string,
+  differ: ProjectionDiffer,
+  started: ZcodeEvent,
+): Promise<void> {
+  if (!differ.residue) return;
+  const turnMessageId = (started.payload ?? {}).messageId;
+  if (typeof turnMessageId !== "string" || !turnMessageId) return;
+  const messages = await fetchMessagesSinceAnchor(
+    server,
+    zcodeSid,
+    differ.historyAnchor,
+    TURN_READ,
+  );
+  if (historyReadFailed(messages)) return;
+  const first = messages.findIndex((m) => {
+    const info = m.info as { id?: string; parentMessageId?: string } | undefined;
+    return info?.id === turnMessageId || info?.parentMessageId === turnMessageId;
+  });
+  differ.markSeen(first < 0 ? messages : messages.slice(0, first));
+  differ.residue = false;
 }

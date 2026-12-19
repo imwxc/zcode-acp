@@ -48,7 +48,6 @@ import type { EventListener } from "../backend/client.js";
 import type { ZcodeEvent } from "../backend/types.js";
 import { isTitleOverridden, renameSessionTask } from "../tasks-index.js";
 import { refreshSessionPresentation } from "../app-session-mirror.js";
-import { refreshTerminalTabTitle } from "../terminal-title.js";
 import type { ZcodeAcpServer } from "../server.js";
 import { log, warn } from "../utils.js";
 import { sendSessionUpdate } from "./io.js";
@@ -151,7 +150,6 @@ export async function renameSessionCore(
     // A rename must not resurrect an alias retired by a remote close
     // (ADR-0006) — same guard as the listener's adoption loop.
     if (!server.discoveryRetiredAt.has(sid)) server.touchSessionSummary(sid, title);
-    refreshTerminalTabTitle(server, sid);
   }
   if (zcodeSid) {
     // Manual intent finalizes the auto-title phase regardless of whether a
@@ -274,7 +272,6 @@ export class SessionTitleListener implements EventListener {
       // next genuine use (markSessionActive).
       if (this.server.discoveryRetiredAt.has(sid)) continue;
       this.server.touchSessionSummary(sid, title);
-      refreshTerminalTabTitle(this.server, sid);
     }
     // The App's row title is the backend's own `sessions-index` summary of
     // this same push (app-session-mirror writes it) — nothing to persist here.

@@ -46,21 +46,23 @@ ACP editor ────── stdio ──────────┘
 
 ## Discovery API
 
-| Endpoint                                               | Auth     | Purpose                                                                                                                                                           |
-| ------------------------------------------------------ | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET /api/health`                                      | none     | Liveness probe; `200` body `ok`.                                                                                                                                  |
-| `GET /api/instances`                                   | required | Registered bridge instances. Add `?probe=1` to verify first.                                                                                                      |
-| `GET /api/instances/{id}/status`                       | required | Real-time per-session running status of one bridge.                                                                                                               |
-| `POST /api/instances/{id}/sessions/{sessionId}/close`  | required | Retire a session from remote discovery — see [Closing a session](#closing-a-session).                                                                             |
-| `POST /api/instances/{id}/sessions/{sessionId}/rename` | required | Rename a session — see [Renaming a session](#renaming-a-session).                                                                                                 |
-| `POST /api/instances/{id}/sessions/{sessionId}/delete` | required | Soft-delete (hide) a session from every listing — see [Deleting a project or session](#deleting-a-project-or-session).                                            |
-| `GET /api/quota`                                       | required | Account-level usage stats — same payload as `account/usage_stats`, no ACP connection needed.                                                                      |
-| `POST /api/upgrade`                                    | required | Trigger the hub's own staleness check — see [Hub self-upgrade](#hub-self-upgrade).                                                                                |
-| `GET /api/projects`                                    | required | Known-project list (remote session-create whitelist) — see below.                                                                                                 |
-| `GET /api/fs/list?path=`                               | required | One directory level for the browse-and-create flow — see [Starting a session in a new directory](#starting-a-session-in-a-new-directory).                         |
-| `GET /api/projects/sessions?workspacePath=`            | required | A project's full session store incl. closed ones — see [Resuming a closed session](#resuming-a-closed-session).                                                   |
-| `POST /api/projects/delete {workspacePath}`            | required | Soft-delete a project and all its sessions (hidden from every listing) — see [Deleting a project or session](#deleting-a-project-or-session).                     |
-| `POST /api/instances {workspacePath[, sessionId]}`     | required | Create a bridge for one known project — a visible terminal TUI window (session-create) or one that boots into a closed session (resume, `sessionId`) — see below. |
+| Endpoint                                               | Auth     | Purpose                                                                                                                                       |
+| ------------------------------------------------------ | -------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /api/health`                                      | none     | Liveness probe; `200` body `ok`.                                                                                                              |
+| `GET /api/instances`                                   | required | Registered bridge instances. Add `?probe=1` to verify first.                                                                                  |
+| `GET /api/instances/{id}/status`                       | required | Real-time per-session running status of one bridge.                                                                                           |
+| `POST /api/instances/{id}/sessions/{sessionId}/close`  | required | Retire a session from remote discovery — see [Closing a session](#closing-a-session).                                                         |
+| `POST /api/instances/{id}/sessions/{sessionId}/rename` | required | Rename a session — see [Renaming a session](#renaming-a-session).                                                                             |
+| `POST /api/instances/{id}/sessions/{sessionId}/delete` | required | Soft-delete (hide) a session from every listing — see [Deleting a project or session](#deleting-a-project-or-session).                        |
+| `GET /api/quota`                                       | required | Account-level usage stats — same payload as `account/usage_stats`, no ACP connection needed.                                                  |
+| `POST /api/upgrade`                                    | required | Trigger the hub's own staleness check — see [Hub self-upgrade](#hub-self-upgrade).                                                            |
+| `GET /api/projects`                                    | required | Known-project list (remote session-create whitelist) — see below.                                                                             |
+| `GET /api/fs/list?path=`                               | required | One directory level for the browse-and-create flow — see [Starting a session in a new directory](#starting-a-session-in-a-new-directory).     |
+| `GET /api/projects/sessions?workspacePath=`            | required | A project's full session store incl. closed ones — see [Resuming a closed session](#resuming-a-closed-session).                               |
+| `POST /api/projects/delete {workspacePath}`            | required | Soft-delete a project and all its sessions (hidden from every listing) — see [Deleting a project or session](#deleting-a-project-or-session). |
+| `GET /api/projects/purge-status`                       | required | Read durable project purge status, optionally scoped by `requestId` or `workspacePath`.                                                       |
+| `POST /api/maintenance/orphan-archives`                | required | Drop task-index rows whose session data the backend no longer has — see [Cleaning up orphaned index rows](#cleaning-up-orphaned-index-rows).  |
+| `POST /api/instances {workspacePath[, sessionId]}`     | required | Create or reuse a bridge for one known project (session-create or resume with `sessionId`) — a headless serve bridge — see below.             |
 
 HTTP auth: `Authorization: Bearer <token>` or `?token=<token>`.
 
@@ -168,7 +170,7 @@ POST {hub}/api/instances  body {"workspacePath":"/Users/me/proj"}
    → 200 {"id":"47073","reused":false}
    → 403 "unknown project"          (path not on the known-project list)
    → 502 (spawn failed / bridge died during startup / never registered;
-          ~10s headless, ~20s when a terminal window is opened)
+          ~10s headless)
 ```
 
 - `GET /api/projects` aggregates the App's tasks index: every workspace that
@@ -189,50 +191,20 @@ POST {hub}/api/instances  body {"workspacePath":"/Users/me/proj"}
   the ZCode session store, so a directory that only ever ran another
   engine's sessions never enters it. See [Starting a session in a new
   directory](#starting-a-session-in-a-new-directory).
-- On create the hub incubates a VISIBLE interactive TUI (Martty) in the machine's
-  terminal (ADR-0016, macOS): the project's owner gets a real local CLI
-  window, and its bridge registers with the hub like any serve instance (it
-  appears in `/api/instances` with `origin:"serve"` — allow up to ~20s for
-  the GUI round-trip). Headless machines, SSH sessions, or
-  `ZCODE_ACP_HUB_TERMINAL=0` fall back to the detached `zcode-acp serve`
-  bridge of the original design. Connect with the normal
+- On create the hub answers with the workspace's live serve-origin instance
+  (`reused: true`) when one exists, and otherwise incubates a detached
+  headless `zcode-acp serve` bridge — the project's owner gets no local
+  window; the desktop app is the local surface. Its bridge registers with
+  the hub like any serve instance (it appears in `/api/instances` with
+  `origin:"serve"` — allow up to ~10s). Connect with the normal
   `WS /acp?instance=<id>` and drive it like any instance; the new
   conversation's cwd is the project directory regardless of what
-  `session/new` sends (session roots are pinned in both surfaces).
-- **Which terminal opens** (nothing is auto-detected — the hub is a
-  background process and macOS has no default-terminal setting):
-  `ZCODE_ACP_HUB_TERMINAL_COMMAND` (a shell command; `{script}` is replaced
-  by the quoted script path) wins over `ZCODE_ACP_HUB_TERMINAL_APP`, which
-  is matched against built-in launch recipes: Terminal and iTerm run the
-  script via `open -a` (both execute `.command`); WezTerm, kitty, and
-  Alacritty are driven by their own CLI (`open -na <app> --args … -e …`);
-  Ghostty opens an AppleScript tab in the project directory that types the
-  script into the default shell (auto-closes when the CLI exits); Warp opens its
-  `warp://action/new_tab?path=…` URI. Any other name passes through to
-  `open -a` as-is. Default: Terminal.app.
-- Create NEVER reuses a live serve-origin instance (ADR-0016 amendment):
-  the App flow lists project history first, which incubates a headless serve
-  bridge, and reuse meant the promised terminal window could never open once
-  a project was browsed. Every create incubates its own window and answers
-  with the NEW instance; concurrent identical creates join the same in-flight
-  spawn instead of racing a duplicate. A client that wants a HEADLESS attach
-  should not POST at all — attach to the instance id the history listing
-  already returns.
-- **Desktop Presence** (ADR-0016 amendment; app ADR-0010): while the ZCode
-  ACP desktop app is present, no window opens for anyone — create AND resume,
-  from the app, the phone, or the web alike — because the desktop app is the
-  presenting surface. The hub sees presence three ways: a proxied ACP
-  connection whose `initialize` carries `clientInfo.name:
-"zcode-acp-remote-desktop"`; an HTTP call stamped `x-zcode-client:
-zcode-acp-remote-desktop` (every desktop hub call is); or such a stamped
-  call within the last 45s — the app polls `GET /api/instances` every 15s
-  for its whole lifetime, so an idle app with no open tab (and therefore no
-  proxied connection) still counts. Under presence the reuse rule flips
-  back: a create or resume answers with the workspace's live serve-origin
-  instance (`reused: true`, nothing spawned) — a resume with the instance
-  already holding that session live, whatever its origin — and only a
-  workspace without one spawns, headless. Attach and `session/new` /
-  `session/load` exactly as after a headless fallback.
+  `session/new` sends (session roots are pinned).
+- Create never spawns a duplicate when a serve-origin bridge is already live
+  for the workspace: the POST answers that instance (`reused: true`, nothing
+  spawned); identical concurrent creates join the same in-flight spawn
+  instead of racing. A client that wants a HEADLESS attach should not POST
+  at all — attach to the instance id the history listing already returns.
 - **A reuse target must run the CURRENT code** (bridge ≥0.83.3): every bridge
   reports a `codeFingerprint` (with its `version`) on each registration. When
   that fingerprint differs from the dist on disk — i.e. a rebuild or release
@@ -248,9 +220,7 @@ zcode-acp-remote-desktop` (every desktop hub call is); or such a stamped
   must never load one conversation), and a stale bridge is never killed — it
   keeps its attached clients and running turns and exits on its own idle
   window.
-- Lifetime depends on the surface: a terminal-TUI instance lives while its
-  window lives (the owner closing it retires the bridge — re-create on
-  demand); the headless fallback exists for remote interest only and exits
+- Lifetime: a serve instance exists for remote interest only and exits
   ~10 minutes after the last client detaches AND the last running turn
   finishes. Treat any vanished instance like a dead bridge.
 - **A hub self-upgrade restart keeps discovery intact** (bridge ≥0.104): the
@@ -293,8 +263,8 @@ POST {hub}/api/instances  body {"workspacePath":"/Users/me/Develop/newproj"}
   With no roots configured everything still browses, but `creatable` is
   true only on known projects. A create that ignores it gets the normal
   403 "unknown project".
-- The create itself is the ordinary session-create flow above (visible
-  terminal TUI on the machine, ~20s budget). After the first ZCode session
+- The create itself is the ordinary session-create flow above (headless
+  serve bridge, ~10s budget). After the first ZCode session
   runs, the directory enters the tasks index and appears in
   `GET /api/projects` like any known project. A directory that only ran
   another engine's sessions stays off that list but keeps answering the
@@ -322,9 +292,9 @@ GET {hub}/api/projects/sessions?workspacePath=/Users/me/proj
 
 POST {hub}/api/instances  body {"workspacePath":"/Users/me/proj",
                                 "sessionId":"sess_9f2…"}
-  → 200 {"id":"47080","reused":false}   (a NEW instance: the terminal window's bridge)
+  → 200 {"id":"47080","reused":false}   (a NEW headless serve instance)
   → 400 "invalid sessionId — session id expected"
-  → 502 (spawn failed / never registered; ~20s — a terminal window opens)
+  → 502 (spawn failed / never registered; ~10s)
 ```
 
 - The listing is the project's backend session store — closed conversations
@@ -347,38 +317,17 @@ POST {hub}/api/instances  body {"workspacePath":"/Users/me/proj",
 - The first listing of a cold project incubates its serve bridge (the same
   machinery as remote session-create; budget ~12s) — later listings and the
   follow-up load reuse it.
-- **Resume in the App (no local surface)**: attach DIRECTLY to the instance
-  the listing already returned (`WS /acp?instance=<listing instance id>` —
-  no POST; a bare POST would now pop a desktop window, see the amendment
-  above), then `session/load {"sessionId":"<the listed id>"}` — history
-  replays and the conversation continues with `session/prompt`, entirely in
-  the client. A cold project (no listing yet) lists first — the listing IS
-  the headless incubator.
-- **Resume on the desktop (ADR-0017, amended by ADR-0020)**: `POST
-/api/instances` with the `sessionId` too — the hub incubates a VISIBLE
-  terminal TUI window that boots straight into that conversation (the same
-  terminal/`ZCODE_ACP_HUB_TERMINAL` selection and headless fallback as
-  session-create). The window lands on the right session AND shows the previous
-  transcript: the bridge serves the boot `session/new` as a load of the target
-  id, replays a chunk-formatted history tail after the response (Martty folds
-  those), and incubates the window with a `DSH_TUI_AUTOPROMPT` trigger that
-  Martty auto-submits at boot — dropping its welcome banner, which would
-  otherwise cover the transcript until the user's first message — and the
-  bridge answers with a one-line ack instead of a model turn. This happens EVEN when a serve bridge is already live
-  (the listing incubated one) — the answer is always the NEW instance, the
-  bridge the window runs on; attach to it and `session/load` the same id to
-  follow along in the client (both surfaces then share one bridge, one
-  backend process). A bogus id still opens the window: the bridge logs the
-  load failure and starts a fresh session instead. The terminal tab is named
-  after the conversation: the hub reads the title from the serve bridge's
-  session history (best-effort, 2s budget — a miss falls back to the project
-  name) and the launch script emits it as an OSC 0 title before starting the
-  CLI (Martty never sets a terminal title itself, so the name sticks).
-  Resuming the same session
-  twice pops two windows; only identical concurrent requests share one
-  incubation. Desktop Presence changes both rules — no window opens, and the
-  live bridge that already holds (or can host) the session answers instead
-  (see the Desktop Presence bullet under session-create).
+- **Resume**: attach DIRECTLY to the instance the listing already returned
+  (`WS /acp?instance=<listing instance id>` — no POST), then
+  `session/load {"sessionId":"<the listed id>"}` — history replays and the
+  conversation continues with `session/prompt`, entirely in the client. A
+  cold project (no listing yet) lists first — the listing IS the headless
+  incubator. `POST /api/instances` with the `sessionId` also works: it
+  answers the instance already holding that session live (`reused: true`),
+  or the workspace's live serve-origin instance, or spawns a headless serve
+  bridge — which loads nothing on its own, so the `session/load` above is
+  still the client's job; concurrent requests for one workspace share a
+  single incubation.
 - **`intent` (optional body field)**: `"auto"` marks the POST as a client's
   own reconnect ladder (a tab re-incubating itself after its bridge left
   discovery); `"user"` — the default when omitted, so older clients need no
@@ -1043,12 +992,8 @@ Everything above describes **editor-origin** bridges (retire-only). For
 session-create/resume — closing the LAST advertised conversation also
 TERMINATES the CLI that hosts it:
 
-- A **terminal TUI** bridge is taken down with one group signal to its whole
-  process tree (cli → martty → bridge); martty restores the TTY and exits
-  cleanly, and each terminal's own close-on-exit preference then takes the
-  window (default: closes in Terminal, iTerm2, Ghostty, Warp).
-- A **headless serve** bridge exits immediately (its idle timeout pulled
-  forward to zero).
+- A **serve** bridge exits immediately (its idle timeout pulled forward to
+  zero).
 
 The instance disappears from `/api/instances` as soon as the exiting bridge
 unregisters (the orderly shutdown path; the heartbeat TTL stays the fallback
@@ -1076,7 +1021,7 @@ The session title is set **once**, automatically: the first prompt seeds a
 provisional title (first non-empty line, capped at 80 chars) and the backend's
 first LLM-generated title may replace it — after that the title is frozen for
 every automatic path. Only a manual rename may change it afterwards: this
-endpoint, the `/rename <title>` slash command (editors and the CLI TUI), or a
+endpoint, the `/rename <title>` slash command (editors), or a
 rename made in the ZCode desktop app.
 
 The bridge applies the rename everywhere (via the shared `renameSessionCore`):
@@ -1181,9 +1126,12 @@ so it needs BOTH the per-request flag and a machine-level arming switch:
 { "delete": { "purge": true } }
 ```
 
-(or env `ZCODE_ACP_DELETE_PURGE=1`). A purge request on an unarmed machine
-answers `403` and deletes nothing — a stolen token must not be able to
-destroy bytes.
+The config is read live. Set `delete.purge: false` to disarm purge even if
+the process started with the environment override enabled. When the setting
+is absent, `ZCODE_ACP_DELETE_PURGE=1` or `true` arms purge. An unarmed machine answers
+purge requests with `403` before writing a tombstone or calling upstream
+deletion. This switch only controls physical purge. The usual authentication
+and permissions still apply to other routes.
 
 ```text
 POST {hub}/api/instances/{id}/sessions/{sid}/delete
@@ -1192,25 +1140,163 @@ POST {hub}/api/instances/{id}/sessions/{sid}/delete
 POST {hub}/api/projects/delete
      body: { "workspacePath": "...", "purge": true }
                                → 200 { "ok": true, "deletedTasks": 12,
-                                        "purged": ["sess_a", "sess_c"],
-                                        "skipped": [{ "id": "sess_b", "reason": "running" }] }
+                                        "requestId": "...", "purged": ["sess_a"],
+                                        "queued": 1, "queuedIds": ["sess_b"],
+                                        "skipped": [{ "id": "sess_b", "reason": "queued for background purge" }] }
 ```
 
-Semantics:
+For a single-session delete, the bridge answers with plain-text `409` if it
+already holds the session live. Otherwise, it writes the tombstone before the
+upstream call. Before executing, it checks every preview-owned ID, including
+children, against the hub's current heartbeat data. This includes live IDs
+that do not appear in `/api/instances`. The precheck does not reserve an idle
+session. Upstream still checks runtime presence and revision before admitting
+the deletion. A live ID or an upstream refusal such as `in-use` returns
+`409 { ok: false, deleted: true, purged: false, reason }`. A `not-found` result
+retires the tombstone and returns `200 { purged: false, reason: "not-found" }`.
+If the hub's live check is unavailable, the tombstone stands and the bridge
+returns `200 { purged: false, reason: "hub liveness unavailable" }` without
+executing the purge.
+Other degraded outcomes can also return `200` with `purged: false` and a reason.
 
-- The **tombstone is written first** — any purge failure degrades to the soft
-  delete (200 with `purged: false` and a `reason`), never a half state.
-- Upstream guards map to `409` with the reason (`running`, `in-use`,
-  `changed`); a session the backend answers `not-found` for (already
-  physically deleted, or soft-deleted upstream — resume refuses both) gets its
-  tombstone **retired** (hidden for good, never revived) and answers
-  `200 { purged: false, reason: "not-found" }`.
-- A completed purge also removes the tasks-index row (its bytes are gone).
-- Project purge relays each session through the workspace's serve bridge (≤4
-  concurrent, ≤200 sessions per request — the overflow is reported in
-  `skipped` with a cap reason, never silently dropped; re-issue to continue);
-  with no serve bridge reachable the tombstones still apply and the answer
-  carries a `warning` plus per-id `skipped` entries.
+Project purge records a durable request and marks accepted rows `deleted=1,
+archived=1`. A current ZCode bridge can finish the work after the hub or bridge
+restarts. The `200` response reports a snapshot of the request. Each queued ID
+also appears in `skipped` alongside rejected and blocked IDs for older clients.
+`purged` reports confirmed byte deletion, including `cleanup_pending` entries.
+For those entries the bridge retries index cleanup without another deletion
+call. `deletedTasks` counts index changes. `queuedIds` can include IDs whose
+outcome the hub could not verify before replying. Poll `requestId` for the
+durable outcome. Cleanup matches the captured index row so replacement rows
+and their archive flags survive.
+
+- Supply an optional non-empty `ids` array with `purge: true` to select only
+  those sessions. IDs must match `/^[\w.:-]+$/` and cannot be `.` or `..`.
+  Invalid requests return `400`.
+  The hub deduplicates IDs in order and verifies ownership for the first 200
+  distinct entries. An ineligible ID takes a slot in that prefix. Indexed
+  sessions outside the captured selection block execution if they appear in a
+  deletion preview. The first admission can include an unindexed descendant
+  whose creation time shows that it already belonged to the tree at enqueue.
+  Receipt continuation and replay require the persisted owned-ID set.
+  Continuation needs a confirmed receipt, and replay needs the original
+  revision. Reissuing the request for an unsettled root keeps its captured
+  selection and timestamp cutoff. Additional IDs can get their own intents.
+  An empty workspace or a selection with no eligible
+  IDs returns `200` with a `requestId` and zero queued or deleted tasks.
+- One request queues up to 200 IDs. IDs beyond the cap appear in `overflowIds`
+  and `skipped`. A whole-workspace purge sets `deleted=1` on overflow rows if
+  their captured index records still match and leaves `archived` as is.
+  Explicit overflow IDs receive no
+  ownership checks or writes. Overflow rows have no durable intent, so their
+  inline soft-delete is their only projection attempt.
+- If storage is unavailable before enqueue commits, the request returns
+  `503` with `Retry-After: 1` and `{ ok: false, retryable: true, error }`. A
+  subsequent workspace-wide request takes a fresh snapshot. If enqueue succeeds
+  and applying the index changes fails, the hub returns `200` with the queued
+  IDs, the actual `deletedTasks` count and a `warning`. The bridge can finish
+  projecting queued IDs during drain. Poll the original `requestId` after a `200`.
+- Reopening a workspace leaves queued purges in place. Later sessions stay
+  outside the recorded selection. The bridge checks the preview's owned sessions
+  against one cutoff per intent. The cutoff is the later of enqueue time and
+  the root's captured index update, plus 60 seconds. An owned session with
+  a backend or tasks-index update time strictly after that cutoff blocks the
+  purge. A backend-reported creation time after enqueue blocks it independently
+  of the grace window. The index creation time helps identify the captured row.
+  A continuation that finishes within the grace window can still be
+  purged once the session is idle. `blocked` leaves the bytes in place and
+  does not undo a projected `deleted=1, archived=1` tombstone. It does not
+  imply that a missing or replaced index row was hidden. An attribution
+  conflict during initial projection is classified as `terminal`.
+- Disarming or reaching the enqueue time limit can make a never-admitted
+  tombstone revivable again. An execute that upstream refused before
+  admission counts as never admitted. The bridge clears only the retirement
+  flag it can attribute to that request and only while the index incarnation
+  still matches. It leaves `deleted=1` in place for normal workspace activity
+  to revive. A row already archived before the request, replaced since, or
+  owned by a newer intent is not restored; repeating the same request does not
+  change that. This does not undo `blocked` on subsequent session activity.
+
+#### Project purge status
+
+`GET /api/projects/purge-status` requires authentication. All filters are
+optional. `workspacePath` scopes entries to one project, and `requestId` always
+includes every retained entry mapped to that request, including settled and
+archived entries. Both filters apply when supplied together. Without a request
+ID, the default includes unarchived active, `blocked` and `gave_up` entries,
+and direct-purge recovery records that have not completed or reached
+`terminal`. The direct-purge records are stored as archived. Add
+`includeSettled=1` to include completed, terminal and other archived entries.
+
+Settled entries without a receipt or barrier can be pruned after 14 days or
+when they fall outside the 1,000 most recently settled entries eligible for
+pruning. An empty result can also mean an
+unknown request or a request with zero eligible IDs. If the status store is
+unavailable, retry this GET after its `503` with `Retry-After: 1` and
+`{ retryable: true, error }`.
+
+Each entry in `{ entries: [...] }` includes its `intentId`, `requestIds`,
+`sessionId`, `workspacePath`, `state`, last disposition and error, cleanup
+warning, attempt counts, and timestamps. An unresolved `gave_up` entry shows
+`hasActiveBarrier: true`. Do not automatically issue another destructive
+attempt. An explicit purge for a locked ID in the same workspace re-arms that
+entry, even if the ID belongs to a child rather than the root: it returns to
+`reconciling` with a fresh attempt budget and time limit, behind the same
+barrier, and recovery then follows the rules below. The request itself sends
+nothing. If purge is armed, the Hub can start a bridge for that recovery. The
+project route links the request ID to the re-armed intent when its root is
+requested and still eligible.
+`completed` requires deletion evidence covering every admitted ID and naming
+none outside the set. A root's completed preview alone may not cover it.
+Completion and absence evidence are not interchangeable. A completed root
+and an empty-tree child do not settle either outcome.
+If the original RPC can no longer take effect and the backend independently
+reports an empty deletion tree for every locked ID, the entry instead becomes
+`terminal` with `lastDisposition: "backend_absent"`. This releases the
+barrier without reporting the session as purged or cleaning up local index,
+archive, or files. Partial evidence keeps the barrier. Once it is released,
+a later eligible delete can create a fresh intent. Poll with the original
+project `requestId` or `includeSettled=1` to see this result. The default
+listing omits the terminal entry, which is not evidence that a purge succeeded.
+
+An HTTP or RPC wait expiring is not proof that upstream stopped. The bridge
+keeps listening for a definite reply and does not issue a concurrent execute.
+Once the original execution can no longer take effect, recovery can replay an
+unconfirmed attempt at most once with the same operation ID, revision and
+owned set. Resuming a confirmed incomplete receipt is a separate continuation
+with a fresh preview of the same held set. Both require purge to remain armed.
+An execute that upstream refuses before admission — a first attempt or the
+replay — returns the entry to the queue and releases the barrier. A preview
+that is merely `in-use` or `running` waits and charges no recovery round.
+Disarming does not cancel an execute already sent, and read-only recovery can
+still settle on an existing bridge. Past the intent time
+limit, unresolved executions or receipts permit only read-only recovery, and
+confirmed deletions with unfinished local cleanup can settle with a warning.
+The Hub does not continuously start bridges for exhausted barriers and does
+not start purge-only bridges while purge is disarmed. A launcher PID is not
+the PID of the deletion handler. Without a confirmed reply or an identified
+backend, another execute or empty-tree release needs separate evidence that
+the previous execute cannot still run, such as a changed boot identity on
+the same machine. Old records did not capture that identity. A wall-clock
+comparison or loss of their recorded bridge PID does not establish that the
+backend or its watchdog exited. Complete deletion evidence can still settle
+the held set without another execute.
+
+An armed direct purge can continue an older incomplete receipt when the
+preview and index agree on ownership and no overlapping intent holds the
+IDs. For a historical receipt, only the requested root is eligible for
+local cleanup. Incomplete-receipt children are still locked and attributed,
+but their current index rows and archive flags are not removed. A purge of
+an already-held ID can write its tombstone before returning
+`409 { purged: false, reason: "owned_set_busy" }`. Poll status for that
+entry's outcome instead of repeatedly requesting deletion.
+Recovery of an already-admitted direct purge uses that admission's
+original index proof, never a new snapshot of replacement rows. A fresh
+queued project purge does not adopt someone else's receipt. Duplicate index
+spellings for the same workspace or missing timestamps
+do not on their own prevent end-to-end deletion. Dirty index rows remain
+tombstoned instead of being physically cleaned up without an incarnation
+proof. Duplicates across different workspaces still block the direct path.
 
 ### Tombstone retirement (sessions whose bytes are gone)
 
@@ -1226,6 +1312,51 @@ failure never retires anything: no verdict means the old blind-revival
 behavior. Bridge-tombstoned sessions (deleted through THIS API, no upstream
 `time_deleted`) keep the full self-heal contract above.
 
+### Cleaning up orphaned index rows
+
+The desktop App's archive management can only permanently delete a session the
+CLI store still holds: its preview walks the store's own `session` table and
+answers `not-found` when the row is absent, and upstream has no "the bytes are
+already gone, drop the index row" path. A store that was rebuilt or migrated
+therefore strands task-index rows that can never be removed from the App —
+they sit in the archive page reporting "Original session data was not found"
+forever.
+
+This route is that missing path:
+
+```text
+POST {hub}/api/maintenance/orphan-archives
+     body: { "dryRun": true }    → 200 { "ok": true, "dryRun": true,
+                                          "checked": 279, "removed": 277,
+                                          "kept": [{ "id": "sess_a", "reason": "running" }],
+                                          "skipped": [] }
+     body: {}                     → same shape, rows actually removed
+     body: { "includeLive": true } → also considers visible (unarchived) rows
+```
+
+Semantics:
+
+- Candidates default to `archived=1 AND deleted=0` rows — exactly the ones the
+  App's archive page offers for deletion and the ones that can get stuck.
+  `includeLive` widens the sweep to visible rows as well (opt-in). Rows
+  younger than a day are never candidates: a session created but not yet
+  prompted has no store row yet (the CLI writes it at the first input) and
+  would preview exactly like a lost one.
+- One request covers every candidate of the scope. The decision is not made by
+  the hub: the candidates are relayed to ONE ZCode serve bridge (the CLI
+  session store is machine-wide), which asks the backend's own v4 deletion
+  preview. `blockedReason: "not-found"` (no session data) and `completed` (a
+  deletion already finished) are **dead**; every other answer — including
+  `running`, `in-use` and any preview failure — is **alive** and keeps its
+  row. A session the store still lists is alive without a preview.
+- Only the INDEX row is removed; no bytes are touched. This is therefore not
+  gated on `delete.purge`.
+- With no fresh serve bridge the hub incubates one, for the first candidate
+  workspace that still exists; with none at all every row is `skipped`
+  (`no serve bridge`) — never an invented verdict.
+- Every row the bridge did not answer for is `skipped`, so a dropped candidate
+  is never silently deleted.
+
 ## Hub self-upgrade
 
 ```text
@@ -1236,8 +1367,9 @@ POST {hub}/api/upgrade   → 200 { "ok": true, "restarting": false, "reason": "u
 Lets a remote client pick up a hub that was rebuilt on the machine (e.g. code
 edited and `pnpm build` run through a remote agent session). A local rebuild
 needs no manual call — `pnpm build`'s last step runs `hub-upgrade-notify`,
-which POSTs here with the configured token (the npm `postinstall` does the
-same for package consumers), so a rebuilt dist is picked up automatically.
+which builds the executable of the new dist and then POSTs here with the
+configured token (the npm `postinstall` does the same for package consumers),
+so a rebuilt dist is picked up automatically.
 The client only **triggers** the check — the restart decision is entirely the
 hub's own. The hub restarts onto the on-disk code only when it judges that
 code NEWER than itself, by any of these signals:
@@ -1335,10 +1467,10 @@ text with an invisible zero-width-space prefix; clients see the text verbatim
 in replay and echoes. Clients should not special-case this.
 
 Skill names are PER-CLIENT in the advertised list: editors that group
-visually (Zed) receive `$name` (e.g. `$tdd`), while martty and clients that
-send no `clientInfo` receive the bare `name` so their `/` completion menu
-surfaces skills at all. Both spellings route identically — `/tdd` and `/$tdd`
-are the same command.
+visually (Zed) receive `$name` (e.g. `$tdd`), while clients that send no
+`clientInfo` receive the bare `name` so their `/` completion menu surfaces
+skills at all. Both spellings route identically — `/tdd` and `/$tdd` are the
+same command.
 
 ## Tail replay and history pagination
 

@@ -47,25 +47,32 @@ import { probeInitialModelCatalog } from "../src/config/initial-model-catalog.js
 const mockReviveCalls: Array<Record<string, unknown>> = [];
 const mockRenames: Array<{ taskId: string; title: string }> = [];
 const mockTaskTitles = new Map<string, { title: string | null; overridden: boolean }>();
-vi.mock("../src/tasks-index.js", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../src/tasks-index.js")>()),
-  reviveTombstonesOnActivity: async (opts: Record<string, unknown>) => {
-    mockReviveCalls.push(opts);
-    return 0;
-  },
-  renameSessionTask: async (taskId: string, title: string) => {
-    mockRenames.push({ taskId, title });
-    return true;
-  },
-  readTaskTitle: async (taskId: string) => mockTaskTitles.get(taskId) ?? null,
-  overriddenTaskTitles: async () => {
-    const out = new Map<string, string>();
-    for (const [id, t] of mockTaskTitles) {
-      if (t.overridden && t.title) out.set(id, t.title);
-    }
-    return out;
-  },
-}));
+vi.mock("../src/tasks-index.js", async (importOriginal) => {
+  // listSessions prefers the consolidated readListingTaskIndex as soon as the
+  // export exists; leave it out so the individually mocked exports below are
+  // the ones the listing reads (same shape as a mock without the spread).
+  const { readListingTaskIndex: _consolidated, ...real } =
+    await importOriginal<typeof import("../src/tasks-index.js")>();
+  return {
+    ...real,
+    reviveTombstonesOnActivity: async (opts: Record<string, unknown>) => {
+      mockReviveCalls.push(opts);
+      return 0;
+    },
+    renameSessionTask: async (taskId: string, title: string) => {
+      mockRenames.push({ taskId, title });
+      return true;
+    },
+    readTaskTitle: async (taskId: string) => mockTaskTitles.get(taskId) ?? null,
+    overriddenTaskTitles: async () => {
+      const out = new Map<string, string>();
+      for (const [id, t] of mockTaskTitles) {
+        if (t.overridden && t.title) out.set(id, t.title);
+      }
+      return out;
+    },
+  };
+});
 
 // In-memory durable alias store (src/lazy-sessions.ts persists this to
 // ~/.zcode/v2/acp-lazy-sessions.json — never touch real disk in tests).
@@ -323,6 +330,36 @@ describe("ensureRealSession", () => {
     // Idempotent: a second call reuses the mapping, no new create.
     await expect(ensureRealSession(server, resp.sessionId)).resolves.toBe(sid);
     expect(calls.filter((c) => c.method === "session/create")).toHaveLength(1);
+  });
+
+  it("warns the backend's reason when session/create is refused (#530)", async () => {
+    // The prompt fails with the SDK's bare "Internal error"; without this line
+    // the refusal left no trace on stderr, and the last warning before it read
+    // as the cause.
+    const server = new ZcodeAcpServer();
+    const resp = await newSession(server, newSessionParams("/tmp/ws"));
+    const { backend } = fakeBackend();
+    const answer = backend.request.bind(backend);
+    backend.request = async (id: number, method: string, params: unknown) =>
+      method === "session/create"
+        ? { id, error: { code: -32000, message: "workspace is not a directory" } }
+        : answer(id, method, params);
+    server.backend = backend;
+    const lines: string[] = [];
+    const write = vi.spyOn(process.stderr, "write").mockImplementation((chunk: unknown) => {
+      lines.push(String(chunk));
+      return true;
+    });
+
+    await expect(ensureRealSession(server, resp.sessionId)).rejects.toThrow(
+      "zcode create failed: workspace is not a directory",
+    );
+    write.mockRestore();
+    expect(lines.join("")).toContain(
+      "cannot create the backend session — zcode create failed: workspace is not a directory",
+    );
+    // The refusal is not sticky: the next use retries the create.
+    expect(server.pendingSessions.get(resp.sessionId)?.creating).toBeUndefined();
   });
 
   it("starts the session in ZCODE_ACP_MODE when it is set", async () => {

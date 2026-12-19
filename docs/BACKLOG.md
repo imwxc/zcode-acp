@@ -282,6 +282,84 @@ ladder is unaffected; at most a model-list divergence on
 CN-unlinked-Start machines (host lists Start models the bridge's snapshot
 does not). The CLI still self-reports `0.17.1` (apps/zcode-cli/package.json).
 
+**The bridge publishes the turn rate, live while a ZCode turn runs
+(2026-12-11 — ADR-0037's amendment implemented; the clients stop dividing for
+themselves) + a stopped turn's reply was replayed once more on the V2 face
+(fixed)**: `tps` = `outputTokens` per second of `llmMs`, one decimal
+(`src/turn-rate.ts`), now rides where the clocks ride — the idle V2
+snapshot's `_meta.zcode.tps`, V1's END `turnState.tps`, the prompt answer's
+`_meta.zcode.usage.tps`, on both faces, a relay engine included. While a
+ZCode turn runs the turn loop republishes the turn's rate so far on the
+RUNNING V2 snapshot every 5 s (the chain's finished turns by their reported
+counts, the turn under way by its stream: text, reasoning and tool-argument
+deltas at 0.85 tokens per CJK character and 0.25 per other UTF-16 unit —
+`estimateOutputTokens`, fitted on 365 completed requests in the session
+store, 1.2% aggregate error on GLM-5.4 and 1.7% on GLM-5.3-Flash). The live
+figure is the final one's estimate, not a second quantity: nothing before
+the chain's LLM clock has run 1 s, nothing while an ask is open, from a
+held prompt or after a cancel, and the END transition drops it. V1 gets no
+live notifications and a relay gets the final figure alone (an engine may
+hand its thought over once, so its stream cannot be estimated). Tests:
+`tests/turn-rate.test.ts`, `tests/event-translator.test.ts` ("live turn
+rate"), `tests/v2-prompt.test.ts` ("v2 live turn rate"),
+`tests/relay-state.test.ts`, `tests/relay-server.test.ts`.
+
+The duplicate: "回合最后的消息还是会出现昨天修复的重复展示问题" — a turn the
+user stopped, the next prompt already queued behind it, and the queued
+turn's END showed the stopped turn's reply a second time (11:29 and 13:10
+in `zcode-acp-2026-12-11.log`: `turn.completed (cancelled)` → 177 ms →
+`adopted backend turn`). NOT #527 (one delta streamed twice during a
+turn): `runEventTurn`'s early exits skip the completion diff, so a stopped
+turn's messages stay after the differ's anchor unseen; the prompt pipeline
+re-baselines on every entry, `runOrphanTurn` — where a queued prompt's turn
+lands, the v4 `sendText` path having run no pipeline — did not, and its
+completion diff read the stopped turn's window too. Now
+`ProjectionDiffer.residue` (raised at every loop entry, lowered by a
+completion diff that read the store) and `baselineResidue` (src/v2/orphan.ts)
+read that window once, only while the flag stands, and mark seen everything
+before the adopted turn's own first message. Regression tests:
+`tests/v2-prompt.test.ts` ("v2 backend-owned turns" — the stopped turn's
+reply once; the adopted turn's own unstreamed reply still replayed).
+
+The stranding gap the same probes exposed (2026-12-11, fixed): after a
+cancel the turn-end drain nudge always lost a race — the stop pair kills the
+generation at once, but `isV4ForegroundActive` still reads running, so the
+nudge was skipped with nothing ever re-evaluating the drain. The debug-log
+runs settled WHY nothing re-evaluates: **upstream publishes no phase change
+for a stop-terminated turn** — `control.phase` stays "running" after the
+stopped turn's last byte — so a wait-for-the-drop design can never fire (one
+was built first and removed; it never triggered live). The settle-time nudge
+now passes `ignoreForeground` for a cancelled turn (the v2 turn path and the
+orphan chain alike), bypassing the tracker-phase guard ALONE; every other
+guard (pending turns, foreign turns, compaction, debounce) still applies,
+and upstream itself never promotes a queue behind its own live generation.
+Re-opening the drain re-opened a replay hole (2026-12-11, fixed the same
+day): a cancelled turn's store row is persisted only AFTER its loop settled
+— no completion diff runs on a cancel — so the row sits unseen, and the
+next turn's entry (`resetTurn`) used to clear the live-delivery record that
+was the only dedup able to identify it. The queued turn's completion diff
+then re-sent the interrupted reply whole (observed live: the stopped turn's
+445 chars arrived as one chunk on the queued turn's idle snapshot).
+`resetTurn` now keeps the live-delivery window; only the completion diff's
+`markSeen` clears it (`resetLiveDelivery`), and every `fetchLastReply`
+fallback re-checks it (`isReplyAlreadyLiveDelivered`) so a stalled or
+text-less turn cannot surface the cancelled predecessor's reply either;
+rewind clears the record explicitly (it re-delivers the old branch on
+purpose). Regression tests: `tests/turn-attribution.test.ts` ("resetTurn
+keeps the live-delivery window; resetLiveDelivery clears it"; "a cancelled
+turn's late-persisted row is not replayed by the NEXT turn's diff").
+The same probes exposed a further, UNFIXED hazard: the catalog probe's
+throwaway `ZcodeAcpServer` (`initial-model-catalog.ts`) shares this
+process's v4 tracker module, and its `ensureBackend` →
+`resetBackendGeneration` wipes the tracker GLOBALLY — a probe re-run
+mid-conversation (observed when an adopted turn's flight re-probed) empties
+the live session's queue/control state until the next frame repopulates it,
+and a nudge racing the wipe sends a bare command upstream rejects ("CAS
+commands require baseRevision and baseLogEpoch"). Regression tests:
+`tests/v2-prompt.test.ts` ("nudges the queue drain on a cancel despite the
+tracker still reading the turn as running"; "still skips the queue drain for
+a natural end while the tracker reads a foreground phase").
+
 **Relay engine parity audit (2026-12-09 — pi reported without tps, automatic
 compaction or file browsing; "many features not aligned, the other engines
 probably too"; four bridge-owned gaps closed, the engine-level list below is
@@ -303,17 +381,35 @@ browsing and the mobile `@` completion (gated on exactly
 `acp_client.rs:187-192`; the requests go to `/api/instances/{id}/fs/*` by the
 CONNECTED instance and the active session, never by engine kind);
 `session.mcp.stdio` (absent from the Capability Contract); the turn clocks;
-the host-triggered auto-compaction. Open items, by user-visible impact:
+the host-triggered auto-compaction. Open items, by user-visible impact
+(items 1–3 were closed in a second batch the same day — ADR-0042 and ADR-0040,
+amendments of 2026-12-09; their entries stay as the record of what was
+missing):
 
-1. **Fork on pi is declared but unreachable** (S/M): the clients offer "fork
-   from here" only on a message that carries a `cursor_update`
-   (`replay.ts:693-710`, `ChatView.tsx:891`), and the adapter emits none; its
+1. **Fork on pi is declared but unreachable** (S/M) — CLOSED: the clients
+   offer "fork from here" only on a message that carries a `cursor_update`
+   (`replay.ts:693-710`, `ChatView.tsx:891`), and the adapter emitted none; its
    `session/fork` clones the whole session and never pi's `fork` at an entry.
+   Now a cursor (`after:<pi entry id>`) follows every user row, replayed and
+   live, for a connection that declared `session.cursors`, and `session/fork`
+   with a cursor is pi's `fork {entryId}` ("after row k" is before row k+1 —
+   pi's wire `fork` has that one position; the last row is `clone`). The
+   relay passes its own row id down in the prompt's `_meta.zcode.messageId`
+   and forwards the `cursorId`.
 2. **An extension's `input` / `editor` dialog is cancelled with a notice, and
-   `select` is coerced into a tool permission** (M): `elicitation/create` is
-   the shape and both clients declare `elicitation.form`.
-3. **A compaction is notices only** (S): the clients render a compaction row
-   from `compaction_update` (id, status, summary — `replay.ts:734`).
+   `select` is coerced into a tool permission** (M) — CLOSED:
+   `elicitation/create` is the shape and both clients declare
+   `elicitation.form`; all three dialogs go out as forms now (the ZCode
+   engine's `q_<i>` / `q_<i>_other` spelling, the only one the clients
+   render). A form every client refused falls back to the old paths (a relay
+   with only editors attached). Known limit: an `editor`'s prefill is shown
+   read-only under the question — no client has a field a form can prefill.
+3. **A compaction is notices only** (S) — CLOSED: `compaction_update` rows
+   (id, `in_progress` → `completed` with the summary / `failed` /
+   `cancelled` — `replay.ts:734`) for a connection that declared
+   `session.compaction`; pi's own mid-turn compaction included. A client that
+   cannot take the row still gets one line of text (the relay's
+   `compactionNotice` behind a relay, the adapter's notice otherwise).
 4. **A prompt during a running turn queues FIFO** (M): pi's `steer` /
    `followUp` and `queue_update` are unused; the relay reports
    `setFollowupMode: { allowed: false }`.
@@ -321,8 +417,13 @@ the host-triggered auto-compaction. Open items, by user-visible impact:
    is not a pi core setting (`settings-schema.d.ts:81-204`) but an extension's,
    and its children show as a generic `tool_call` (`kind: "other"`) — no
    `subagent_update`, no child transcript; `plan_update` needs the todo tool's
-   name and result shape. The installed extensions' shapes were NOT read
-   (the owner's `~/.pi` config is off limits to an audit) — both wait on that.
+   name and result shape. Partly read since (owner's approval, 2026-12-09 —
+   three non-secret keys of `~/.pi/agent/settings.json`, nothing else):
+   packages `pi-subagents`, `pi-mcp-adapter`, `pi-cache-optimizer`;
+   extensions `+builtin:mcp`, `+builtin:tool-search`; `subagents:
+{ disableBuiltins: true }` — so subagents ARE `pi-subagents`, with pi's
+   builtins off. The packages' own shapes (tool names, results, events) were
+   not read: both items still wait on that.
 6. Smaller: `summarization_retry_*` silent; `setStatus` / `setWidget`
    dropped; model metadata (`maxTokens`, cost) dropped; skills lose their
    `source`; image tool results dropped; `allow_always` is per-session memory
@@ -342,6 +443,31 @@ upstream through the real SDK router. Two accepted residuals of the turn
 clocks: an agent that reports no tool `in_progress` (unmeasured for `agy
 acp`) keeps its whole wall time as `llmMs`, and an agent that sends its own
 idle `state_update` gets the clocks on the prompt result alone.
+
+**4.2.1 bundle audit (2026-12-16 — desktop `4.2.1.11467`, CLI `0.18.4`;
+public source checkout still at v4.2.0 `82a618d4`; pin added, bundle-audited,
+no protocol drift)**: bundle-only update (upstream `git ls-remote` still has
+only the `v4.0.0` tag and `main` at `82a618d4`). Audited against the installed
+bundle vs the 4.2.0 source baseline: all 113 literal names of
+`zcodeProtocolMethods` present; all 180 slash literals across the
+`zcode-protocol` / `zcode-protocol-v4` source present; every 4.2-only marker
+present (`repetition_loop`, `managed-worktree`, `listSessionSubagents`,
+`workspace_file_change_summary`, `activityAvatarDismissed`, `latestFileChanges`,
+`v4/telemetry/turn-failure`, `discontinuous`, `replacementKind`,
+`applyResumedSubagentSpawned`) and the bridge-depended runtime invariants
+(`requiresClientRequestSigning`, `enc:v2:os` / `enc:v2:env`,
+`oauth:linked_bigmodel` / `zai_cn`, `node:sea`, deferred persistence, compact
+outcomes, `agentAlwaysBackgroundEnabled`, `goal_rewind_requires_atomic_target_restore`)
+unchanged. Provider table revision 53 (sha256 `a62f7b29…`, 295,214 bytes),
+`zcode.cjs` 16,198,741 bytes sha256 `9241ffb1…`. Live probe (hermetic HOME,
+Node 24.24.0, empty env, `.zcode/scratch/catalog-probe-420.mjs`):
+`verified:true`, `bound:true`, `pin=match`, `preloadRan:false`; the fixture
+tree returned `account:bigmodel-individual-coding-plan\GLM-5.4` (current,
+reasoningLevel max) / `GLM-5.3` / `GLM-5.3-Flash`, and a fresh bridge's first
+`session/new` carried the same model select; `session` / `session_entry` /
+`session_input` / `session_runtime_presence` 0 rows in `db.sqlite`; 5.7 s.
+Under Bun 1.4.5 the resolver picks the same Node, `verified:true`,
+`bound:true`, `pin=match`.
 
 **4.2.0 bundle audit + the Bun-hosted catalog probe (2026-12-09 — desktop
 `4.2.0.11320`, CLI `0.18.3`; source checkout at v4.2.0 `82a618d4`; pin added,

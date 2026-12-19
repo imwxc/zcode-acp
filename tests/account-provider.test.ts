@@ -67,8 +67,9 @@ import {
   startPlanRequestAuthFor,
   zcodeCredentialsPresent,
 } from "../src/config/account-provider.js";
-import { saveBridgeAccount } from "../src/config/bridge-accounts.js";
-import {} from "../src/config/options.js";
+import { readCredentialConfig, saveBridgeAccount } from "../src/config/bridge-accounts.js";
+import { buildInitialConfigOptions, loadAllModels } from "../src/config/options.js";
+import { buildProviderRegistry } from "../src/config/provider-registry.js";
 import {
   resetStartPlanVerdictForTests,
   setStartPlanVerdict,
@@ -78,6 +79,7 @@ import {
   setTeamPlanVerdict,
 } from "../src/config/team-plan-verdict.js";
 import { authenticate } from "../src/handlers/authenticate.js";
+import { ZcodeAcpServer } from "../src/server.js";
 /** Minimal bundled table with two coding-plan providers (one zai, one bigmodel). */
 const TABLE = {
   schemaVersion: 1,
@@ -415,6 +417,30 @@ describe("fresh desktop-only layout — encrypted store entitlement (#320)", () 
   });
 });
 
+describe("a desktop layout without legacy config.json (#530)", () => {
+  it("reads as no providers instead of throwing when the file is absent", () => {
+    // A 3.12+ desktop never writes config.json, and no bridge account is saved.
+    expect(readCredentialConfig(zcodeCfgPath.value)).toEqual({ provider: {} });
+  });
+
+  it("builds an empty registry from it, so session creation's sync has nothing to warn about", () => {
+    expect(buildProviderRegistry().providers).toEqual([]);
+  });
+
+  it("keeps a saved bridge account standing on its own while the file is absent", async () => {
+    vi.stubEnv("ZCODE_HOME", path.join(root, ".zcode"));
+    await saveBridgeAccount("zai", "bridge-zai-key");
+    expect(Object.keys(readCredentialConfig(zcodeCfgPath.value).provider ?? {})).toEqual([
+      "builtin:zai-coding-plan",
+    ]);
+  });
+
+  it("reads a present but unparseable file as no providers too", () => {
+    writeFileSync(zcodeCfgPath.value, "{ not json");
+    expect(readCredentialConfig(zcodeCfgPath.value)).toEqual({ provider: {} });
+  });
+});
+
 describe("client-signing shape gate (#450)", () => {
   // Desktop 4.0.0 / CLI 0.18 sign every individual coding-plan model request
   // and parse the served key as the signing credential; a key the parser
@@ -605,6 +631,71 @@ describe("authenticate (#344)", () => {
     ]);
     expect(zcodeCredentialsPresent()).toBe(true);
     expect(authenticate({ methodId: "zcode-credentials" })).toEqual({});
+  });
+});
+
+describe("standalone CLI Coding Plan OAuth", () => {
+  const zai = "account:zai-individual-coding-plan";
+  const standalone = {
+    "oauth:zai:access_token": "login-jwt",
+    [`account-provider:${zai}:identity`]: "standalone-account",
+    [`account-provider:${zai}:auth-source`]: "oauth",
+  };
+
+  it("uses the CLI's individual plan for discovery and request auth without Desktop settings", () => {
+    writeCredentialStore(standalone);
+    expect(authenticate({ methodId: "zcode-credentials" })).toEqual({});
+    expect(buildAccountProviderConfig()!.providers[zai]!.access.entitled).toBe(true);
+    expect(
+      entitledCodingPlanModels().map(({ providerId, modelId }) => [providerId, modelId]),
+    ).toContainEqual(["builtin:zai-coding-plan", "GLM-5.3"]);
+    expect(codingPlanRequestAuthFor(zai)).toBeNull();
+    expect(oauthProjectTokenFamilyFor(zai)).toBe("zai");
+  });
+
+  it("finds the plan with no built-in table to read (a PATH install, no desktop bundle)", () => {
+    // Nothing is derived for a bin link, so a machine without the desktop
+    // app has no table: the official pair the shipped table carries stands in.
+    const missing = path.join(root, "config", "provider", "missing.json");
+    builtinProviderEnv.mockReturnValue({ ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: missing });
+    process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE = missing;
+    writeCredentialStore(standalone);
+    expect(readBuiltinTable()).toBeNull();
+    expect(zcodeCredentialsPresent()).toBe(true);
+    expect(authenticate({ methodId: "zcode-credentials" })).toEqual({});
+    expect(oauthProjectTokenFamilyFor(zai)).toBe("zai");
+  });
+
+  it.each([
+    ["a bare login", { "oauth:zai:access_token": "login-jwt" }],
+    ["a missing access token", { ...standalone, "oauth:zai:access_token": "" }],
+    ["a manual auth source", { ...standalone, [`account-provider:${zai}:auth-source`]: "manual" }],
+    [
+      "two standalone plans",
+      {
+        ...standalone,
+        "oauth:bigmodel:access_token": "bigmodel-jwt",
+        "account-provider:account:bigmodel-individual-coding-plan:identity": "other-account",
+        "account-provider:account:bigmodel-individual-coding-plan:auth-source": "oauth",
+      },
+    ],
+  ])("keeps the readiness failure with %s", (_name, entries) => {
+    writeCredentialStore(entries);
+    expect(zcodeCredentialsPresent()).toBe(false);
+    expect(oauthProjectTokenFamilyFor(zai)).toBeNull();
+  });
+
+  it("preserves an explicit Desktop connection", () => {
+    writeCredentialStore({ ...standalone, "oauth:bigmodel:access_token": "bigmodel-jwt" });
+    writeFileSync(
+      path.join(dataRoot.value, "setting.json"),
+      JSON.stringify({
+        providerFamilyConnectionSelections: { bigmodel: { kind: "individual-coding-plan" } },
+      }),
+    );
+    const providers = buildAccountProviderConfig()!.providers;
+    expect(providers[zai]!.access.entitled).toBe(false);
+    expect(providers["account:bigmodel-individual-coding-plan"]!.access.entitled).toBe(true);
   });
 });
 
@@ -1116,5 +1207,82 @@ describe("Team Coding Plan entitlement and ACP model exposure", () => {
       family: "bigmodel",
       team: TEAM_SELECTION,
     });
+  });
+});
+
+describe("ACP model display names from provider_config.json", () => {
+  it("names a registry-snapshot provider that has no personal model rules", async () => {
+    writeFileSync(zcodeCfgPath.value, JSON.stringify({ provider: {} }));
+    writeFileSync(
+      path.join(dataRoot.value, "provider_config.json"),
+      JSON.stringify({
+        config: {
+          providerConfigRules: {
+            providerRules: [
+              {
+                providerId: "bigmodel-api",
+                providerName: "Work Plan",
+                enabled: true,
+                config: { access: { type: "zhipu-coding-plan-api-key", apiKey: "key-work" } },
+              },
+              {
+                providerId: "bigmodel-api-2",
+                providerName: "Personal Plan",
+                enabled: true,
+                config: { access: { type: "zhipu-coding-plan-api-key", apiKey: "key-personal" } },
+              },
+              {
+                providerId: "account:bigmodel-individual-coding-plan",
+                providerName: "Renamed Builtin Plan",
+                enabled: true,
+              },
+            ],
+          },
+          modelConfigRules: {
+            // ZCode 4.x writes model rules only for the first manual key; the
+            // second key's models come from the coding-plan catalog alone.
+            providerModelRules: [
+              { providerId: "bigmodel-api", modelId: "GLM-5.3", config: { enabled: true } },
+            ],
+          },
+        },
+      }),
+    );
+
+    expect(loadAllModels().map((m) => m.providerId)).toEqual(["bigmodel-api"]);
+
+    const server = new ZcodeAcpServer();
+    try {
+      const options = await buildInitialConfigOptions(server, undefined, {
+        session: { sessionId: "sess-1" },
+        settings: {
+          model: {
+            current: { providerId: "bigmodel-api-2", modelId: "GLM-5.4" },
+            available: [
+              { ref: { providerId: "bigmodel-api", modelId: "GLM-5.4" } },
+              { ref: { providerId: "bigmodel-api-2", modelId: "GLM-5.4" } },
+              {
+                ref: { providerId: "account:bigmodel-individual-coding-plan", modelId: "GLM-5.4" },
+              },
+            ],
+          },
+        },
+      });
+      const modelOption = options.find((option) => option.id === "model");
+      expect(modelOption?.type).toBe("select");
+      if (modelOption?.type !== "select") throw new Error("expected a select model option");
+      expect(modelOption.options).toEqual(
+        expect.arrayContaining([
+          { value: "bigmodel-api\\GLM-5.4", name: "Work Plan › GLM-5.4" },
+          { value: "bigmodel-api-2\\GLM-5.4", name: "Personal Plan › GLM-5.4" },
+          {
+            value: "account:bigmodel-individual-coding-plan\\GLM-5.4",
+            name: "Renamed Builtin Plan › GLM-5.4",
+          },
+        ]),
+      );
+    } finally {
+      server.dispose();
+    }
   });
 });

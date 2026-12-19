@@ -5,6 +5,194 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.118.3](https://github.com/william0wang/zcode-acp/compare/v0.118.2...v0.118.3) (2026-12-18)
+
+
+### Bug Fixes
+
+* preserve Bash command exit code and failure status ([#580](https://github.com/william0wang/zcode-acp/issues/580)) ([9a01d49](https://github.com/william0wang/zcode-acp/commit/9a01d49ed12da8a22f7b50b6d39f07dec7a8c56a))
+* **relay:** persist prompt idempotency across restarts ([#579](https://github.com/william0wang/zcode-acp/issues/579)) ([ec4a937](https://github.com/william0wang/zcode-acp/commit/ec4a937dafa9fe8fc29361447e4516590fbff90c))
+
+## [0.118.2](https://github.com/william0wang/zcode-acp/compare/v0.118.1...v0.118.2) (2026-12-18)
+
+
+### Bug Fixes
+
+* **backend:** don't detach the backend on Windows so its children stop opening console windows ([#571](https://github.com/william0wang/zcode-acp/issues/571)) ([b8e7ef4](https://github.com/william0wang/zcode-acp/commit/b8e7ef4a5da207b6bf2094fe01572ef9b54e7752))
+* **config:** find the standalone coding plan when the built-in table is absent ([#576](https://github.com/william0wang/zcode-acp/issues/576)) ([75179f1](https://github.com/william0wang/zcode-acp/commit/75179f1d96483a49021d2017ce69185cd6da1d55))
+* discover standalone ZCode Coding Plan OAuth ([#572](https://github.com/william0wang/zcode-acp/issues/572)) ([3ed433c](https://github.com/william0wang/zcode-acp/commit/3ed433c45959343faf88f1accf7a73e7066df77f))
+* **relay:** align replay metadata and resume snapshots ([#570](https://github.com/william0wang/zcode-acp/issues/570)) ([cee81d4](https://github.com/william0wang/zcode-acp/commit/cee81d46786ae0cef3b5e9dfa6a6f6bab3e36891))
+* **relay:** send the failed-resume snapshot before the closed view is restored ([#574](https://github.com/william0wang/zcode-acp/issues/574)) ([86539ea](https://github.com/william0wang/zcode-acp/commit/86539ea8257f26c0fb9cb92d89fa3fc9d0c23371))
+* **v2:** recheck close holders under the conversation's live spellings ([#575](https://github.com/william0wang/zcode-acp/issues/575)) ([896d0ee](https://github.com/william0wang/zcode-acp/commit/896d0eed7a355dc6248caa1fbf8e01a4c1ae8cff))
+* **v2:** recheck holders after force-settle before retiring session ([#568](https://github.com/william0wang/zcode-acp/issues/568)) ([c29fbba](https://github.com/william0wang/zcode-acp/commit/c29fbbad4b6b3f2ec579c6018d069f73e8851305))
+
+
+### Performance Improvements
+
+* **history:** consolidate fresh index reads and timestamp parsing ([#569](https://github.com/william0wang/zcode-acp/issues/569)) ([308f3af](https://github.com/william0wang/zcode-acp/commit/308f3afc88ee8af8a9eb1c8db62784420d0e65e8))
+
+## [0.118.1](https://github.com/william0wang/zcode-acp/compare/v0.118.0...v0.118.1) (2026-12-16)
+
+
+### Bug Fixes
+
+* **config:** pin the 4.2.1 desktop bundle for the catalog probe ([#566](https://github.com/william0wang/zcode-acp/issues/566)) ([071b649](https://github.com/william0wang/zcode-acp/commit/071b64951af245e6e112ad490989094f6bc782cc))
+
+## [0.118.0](https://github.com/william0wang/zcode-acp/compare/v0.117.0...v0.118.0) (2026-12-16)
+
+
+### Features
+
+* move the Node runtime floor to 24 ([#564](https://github.com/william0wang/zcode-acp/issues/564)) ([b2327c4](https://github.com/william0wang/zcode-acp/commit/b2327c44031e066dc5ccc938977c2b900722bd93))
+
+## [0.117.0](https://github.com/william0wang/zcode-acp/compare/v0.116.6...v0.117.0) (2026-12-16)
+
+
+### Features
+
+* compile the bridge in place and launch the desktop app ([#562](https://github.com/william0wang/zcode-acp/issues/562)) ([4b0c833](https://github.com/william0wang/zcode-acp/commit/4b0c8336f6a0732328069d65c274be74d0868f0e))
+
+## [0.116.6](https://github.com/william0wang/zcode-acp/compare/v0.116.5...v0.116.6) (2026-12-16)
+
+
+### Bug Fixes
+
+* **config:** resolve personal provider names for registry-snapshot models ([#557](https://github.com/william0wang/zcode-acp/issues/557)) ([16bb2b2](https://github.com/william0wang/zcode-acp/commit/16bb2b256ff527f2f3d2ec764c9b4b056d5b24eb))
+* fall back to the OAuth login JWT when the quota CLI's static plan key is stale ([#554](https://github.com/william0wang/zcode-acp/issues/554)) ([1006c1b](https://github.com/william0wang/zcode-acp/commit/1006c1b3b4a115303f8388dde743240d21de1c2b))
+* **relay:** harvest the command menu an open, resume or fork answer carries ([#559](https://github.com/william0wang/zcode-acp/issues/559)) ([05119a3](https://github.com/william0wang/zcode-acp/commit/05119a3597187d44148f565bd6ea3ffc7e1b103d))
+* **session:** keep the busy turn-state on subscribe failure; release v4 observation on close ([#560](https://github.com/william0wang/zcode-acp/issues/560)) ([70e82eb](https://github.com/william0wang/zcode-acp/commit/70e82ebf3cc1e0f3a1990e3e61b49e8e00b0b7b8))
+* **v2:** merge prompt-key writes under the shared file lock ([#558](https://github.com/william0wang/zcode-acp/issues/558)) ([5653dea](https://github.com/william0wang/zcode-acp/commit/5653dea22e444f0343b8656db5507e0ea789dd93))
+
+
+### Performance Improvements
+
+* **archive:** read archive flags at most once per native session list ([#555](https://github.com/william0wang/zcode-acp/issues/555)) ([7f5fe9c](https://github.com/william0wang/zcode-acp/commit/7f5fe9c07a0d523e007b317fd8162b099b2b2e67))
+
+## [0.116.5](https://github.com/william0wang/zcode-acp/compare/v0.116.4...v0.116.5) (2026-12-13)
+
+
+### Bug Fixes
+
+* **backend:** use the selected Windows desktop entry for version checks ([c459916](https://github.com/william0wang/zcode-acp/commit/c459916f306323f1ca8b658e21b680f9648fd462))
+* **relay:** follow engine cursors when listing sessions and history ([b002b6a](https://github.com/william0wang/zcode-acp/commit/b002b6ab886ce193184f6175284474c4b37c6155))
+* **remote:** include older ZCode sessions in project history ([0322f63](https://github.com/william0wang/zcode-acp/commit/0322f639e00c24ccf36535a5ed5c51ef924c8cb3))
+* **v2:** coalesce prompt retries during insertion and lazy creation ([1af0812](https://github.com/william0wang/zcode-acp/commit/1af0812c50b18e64b490f1fa13707013d2635a97))
+* **v2:** preserve a queue pause when an automatic drain retries ([c758889](https://github.com/william0wang/zcode-acp/commit/c758889d12641900075f714fda57405fda3675b1))
+
+## [0.116.4](https://github.com/william0wang/zcode-acp/compare/v0.116.3...v0.116.4) (2026-12-13)
+
+
+### Bug Fixes
+
+* **relay:** answer a mid-turn attach on pi from its own session files ([f6e0457](https://github.com/william0wang/zcode-acp/commit/f6e04577a2a4cfad53cc9bf83f0000bd50f19309))
+
+## [0.116.3](https://github.com/william0wang/zcode-acp/compare/v0.116.2...v0.116.3) (2026-12-11)
+
+
+### Bug Fixes
+
+* **relay:** slice at whole user messages, keep pages out of the transcript, answer the reconcile attach ([#540](https://github.com/william0wang/zcode-acp/issues/540)) ([be75838](https://github.com/william0wang/zcode-acp/commit/be75838bea690af6185179a79b1aa9e5ad6bae41))
+
+## [0.116.2](https://github.com/william0wang/zcode-acp/compare/v0.116.1...v0.116.2) (2026-12-11)
+
+
+### Bug Fixes
+
+* **relay:** serve the clients' _zcode_tail replay contract from the engine store ([#538](https://github.com/william0wang/zcode-acp/issues/538)) ([08d7bcb](https://github.com/william0wang/zcode-acp/commit/08d7bcbdf6aa1ecab9df2924b8edd4c029140983))
+
+## [0.116.1](https://github.com/william0wang/zcode-acp/compare/v0.116.0...v0.116.1) (2026-12-11)
+
+
+### Bug Fixes
+
+* **v2:** drain the queue behind a cancel and stop the interrupted reply from replaying ([#536](https://github.com/william0wang/zcode-acp/issues/536)) ([3c1dc77](https://github.com/william0wang/zcode-acp/commit/3c1dc77ba5ad1a77a4aadc7bd79f8fc9fefbfdda))
+
+## [0.116.0](https://github.com/william0wang/zcode-acp/compare/v0.115.0...v0.116.0) (2026-12-11)
+
+
+### Features
+
+* publish the turn rate from the bridge, live while a ZCode turn runs ([#533](https://github.com/william0wang/zcode-acp/issues/533)) ([4c04f9d](https://github.com/william0wang/zcode-acp/commit/4c04f9ddb660cf9b7cf3eec69ff9b51a282776d2))
+
+
+### Bug Fixes
+
+* **v2:** baseline an abandoned turn's messages before a backend-owned turn's completion diff ([#534](https://github.com/william0wang/zcode-acp/issues/534)) ([760b6ee](https://github.com/william0wang/zcode-acp/commit/760b6eef221f629f8daf0b0a4d9e9a9acaae8458))
+
+## [0.115.0](https://github.com/william0wang/zcode-acp/compare/v0.114.3...v0.115.0) (2026-12-11)
+
+
+### Features
+
+* **hub:** queue durable purge completion for offline workspaces ([#496](https://github.com/william0wang/zcode-acp/issues/496)) ([86f32ec](https://github.com/william0wang/zcode-acp/commit/86f32ec4ca36a5cb92bf89d8bd6a8445a0c2cecb))
+
+## [0.114.3](https://github.com/william0wang/zcode-acp/compare/v0.114.2...v0.114.3) (2026-12-11)
+
+
+### Bug Fixes
+
+* **sandbox:** keep a declined sandbox ask reading as one turn on the same backend ([e9909f9](https://github.com/william0wang/zcode-acp/commit/e9909f99ab2da1f8f7175ddf5980e82716d4228c))
+* **session:** read an absent legacy config.json as empty and report a refused session create ([e43f42a](https://github.com/william0wang/zcode-acp/commit/e43f42ad69f1c9e18562f38bde9c5ab1f19be24b))
+* **stats:** drop each model request's wait for its first output from llmMs ([193624d](https://github.com/william0wang/zcode-acp/commit/193624da342ab8ab5fcb5eafeaba0b04795ea920))
+
+## [0.114.2](https://github.com/william0wang/zcode-acp/compare/v0.114.1...v0.114.2) (2026-12-10)
+
+
+### Bug Fixes
+
+* **v2:** drop duplicated text deltas and settle the items the safety net retires ([#527](https://github.com/william0wang/zcode-acp/issues/527)) ([ca80322](https://github.com/william0wang/zcode-acp/commit/ca803225f1becb1bd29fd8b38444c7c762eaed68))
+
+## [0.114.1](https://github.com/william0wang/zcode-acp/compare/v0.114.0...v0.114.1) (2026-12-10)
+
+
+### Bug Fixes
+
+* **relay:** align ACP v2 replay, capabilities and session responses ([#523](https://github.com/william0wang/zcode-acp/issues/523)) ([fc20297](https://github.com/william0wang/zcode-acp/commit/fc202973373b4fb20747af4d3ab4b68415a1b3e8))
+* **v2:** consume session/list pagination cursor ([#521](https://github.com/william0wang/zcode-acp/issues/521)) ([ad4be25](https://github.com/william0wang/zcode-acp/commit/ad4be25dd99ba1553fd5623c96ddcab5e60868e4))
+* **v2:** keep session resume replay scoped to the requesting client ([#522](https://github.com/william0wang/zcode-acp/issues/522)) ([8365f3a](https://github.com/william0wang/zcode-acp/commit/8365f3aa1d84056172d778ba6ccffa6fc5118b55))
+
+## [0.114.0](https://github.com/william0wang/zcode-acp/compare/v0.113.2...v0.114.0) (2026-12-10)
+
+
+### Features
+
+* **relay:** fork cursors, dialog forms and compaction rows on relay engines ([#524](https://github.com/william0wang/zcode-acp/issues/524)) ([b5b502e](https://github.com/william0wang/zcode-acp/commit/b5b502e5af34397382dd93034bf92329fea47d76))
+
+## [0.113.2](https://github.com/william0wang/zcode-acp/compare/v0.113.1...v0.113.2) (2026-12-10)
+
+
+### Bug Fixes
+
+* **resolve:** launch a linked CLI entry on a Node the probe accepts ([#519](https://github.com/william0wang/zcode-acp/issues/519)) ([7c243ff](https://github.com/william0wang/zcode-acp/commit/7c243ff93898b3a5fd89b5512d63db665ab98c0e))
+
+## [0.113.1](https://github.com/william0wang/zcode-acp/compare/v0.113.0...v0.113.1) (2026-12-10)
+
+
+### Bug Fixes
+
+* **resolve:** refuse a Node the ZCode CLI cannot run on and say how to upgrade ([#517](https://github.com/william0wang/zcode-acp/issues/517)) ([74a0403](https://github.com/william0wang/zcode-acp/commit/74a04033de9611a52eec621ca0ef5e6aecbac3aa))
+
+## [0.113.0](https://github.com/william0wang/zcode-acp/compare/v0.112.1...v0.113.0) (2026-12-09)
+
+
+### Features
+
+* honor ZCODE_BIN as the desktop bundle entry on every platform ([#502](https://github.com/william0wang/zcode-acp/issues/502)) ([3c51623](https://github.com/william0wang/zcode-acp/commit/3c51623713a65d7d120c94a6d7baaf60129d2183))
+
+## [0.112.1](https://github.com/william0wang/zcode-acp/compare/v0.112.0...v0.112.1) (2026-12-09)
+
+
+### Bug Fixes
+
+* **config:** prefer the runtime provider table on a revision tie so the CLI can lock it ([#513](https://github.com/william0wang/zcode-acp/issues/513)) ([2695deb](https://github.com/william0wang/zcode-acp/commit/2695deb2aa1c117f5dc2d8a8fab53fe560d64efd))
+
+## [0.112.0](https://github.com/william0wang/zcode-acp/compare/v0.111.0...v0.112.0) (2026-12-09)
+
+
+### Features
+
+* **remote:** add a maintenance sweep for task-index rows whose session data is gone ([#510](https://github.com/william0wang/zcode-acp/issues/510)) ([262e3d7](https://github.com/william0wang/zcode-acp/commit/262e3d7bc909830838d0be2c48118b8316ed4377))
+
 ## [0.111.0](https://github.com/william0wang/zcode-acp/compare/v0.110.0...v0.111.0) (2026-12-09)
 
 

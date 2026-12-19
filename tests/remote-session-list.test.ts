@@ -1,254 +1,301 @@
-/**
- * Session history endpoint (ADR-0015, amended by ADR-0017): the bridge-side
- * GET /sessions handler through a real loopback HTTP server with an
- * in-memory ZcodeAcpServer and a fake backend. Proves that currently
- * executing conversations (live or running on this bridge) are EXCLUDED —
- * they belong to discovery, and resuming one would load it onto a second
- * bridge — that closed conversations list with the compatibility row shape,
- * and the pagination that keeps long-lived projects browsable (newest first,
- * limit + before cursor, exclusion applied before the window).
- */
+import { once } from "node:events";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import path from "node:path";
 
-import { createServer, type Server } from "node:http";
+import { beforeEach, expect, it, onTestFinished, vi } from "vitest";
 
-import { afterEach, describe, expect, it, vi } from "vitest";
+const listSessionsHook = vi.hoisted(() => ({
+  override: null as
+    | null
+    | (() => Promise<{
+        sessions: Array<{
+          sessionId: string;
+          cwd: string;
+          title?: string;
+          updatedAt?: string | null;
+        }>;
+      }>),
+}));
 
-// Tombstones: listSessions consults hiddenTaskIds() (deleted/archived rows in
-// the App's tasks index) before sorting. Mock only that function — the rest
-// of tasks-index stays real (its module graph is imported by the server).
-const hiddenMock = vi.hoisted(() => ({ ids: new Set<string>() }));
-vi.mock("../src/tasks-index.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../src/tasks-index.js")>();
-  return { ...actual, hiddenTaskIds: async () => hiddenMock.ids };
+vi.mock("../src/handlers/session.js", async (getOriginal) => {
+  const original = await getOriginal<typeof import("../src/handlers/session.js")>();
+  return {
+    ...original,
+    listSessions(...args: Parameters<typeof original.listSessions>) {
+      if (listSessionsHook.override) {
+        return listSessionsHook.override() as ReturnType<typeof original.listSessions>;
+      }
+      return original.listSessions(...args);
+    },
+  };
 });
 
 import type { ZcodeBackend } from "../src/backend/client.js";
+import { listSessions } from "../src/handlers/session.js";
+import type { BridgeHistoryPage } from "../src/remote/bridge-target.js";
 import { zcodeBridgeTarget } from "../src/remote/endpoint.js";
 import { createSessionListHandler } from "../src/remote/session-list-endpoint.js";
-import {} from "../src/settings/workflow-run-dismissals.js";
 import { ZcodeAcpServer } from "../src/server.js";
+import { zcodeHomeDir } from "../src/utils.js";
 
-const cleanups: Array<() => Promise<void> | void> = [];
+const WORKSPACE = "/test/project";
 
-afterEach(async () => {
-  hiddenMock.ids = new Set();
-  while (cleanups.length) {
-    const stop = cleanups.pop()!;
-    await stop();
-  }
+function archiveStoreFile(): string {
+  return path.join(zcodeHomeDir(), "v2", "acp-archived-sessions.json");
+}
+
+function writeRawArchiveStore(content: string): void {
+  const file = archiveStoreFile();
+  mkdirSync(path.dirname(file), { recursive: true });
+  writeFileSync(file, content, "utf8");
+}
+
+beforeEach(() => {
+  rmSync(archiveStoreFile(), { force: true });
+  listSessionsHook.override = null;
 });
 
-/** Boot the list handler on an ephemeral port; returns its base URL. */
-async function bootList(server: ZcodeAcpServer): Promise<string> {
-  const handler = createSessionListHandler(zcodeBridgeTarget(server));
-  const httpServer: Server = createServer((req, res) => {
-    if (new URL(req.url ?? "/", "http://127.0.0.1").pathname === "/sessions") handler(req, res);
-    else {
-      res.writeHead(404, { "Content-Type": "text/plain" });
-      res.end("not found");
-    }
-  });
-  await new Promise<void>((resolve) => httpServer.listen(0, "127.0.0.1", resolve));
-  cleanups.push(() => new Promise<void>((resolve) => httpServer.close(() => resolve())));
-  const addr = httpServer.address();
-  return `http://127.0.0.1:${typeof addr === "object" && addr ? addr.port : 0}`;
-}
-
-/** Fake backend answering only session/list with the given sessions array. */
-function listBackend(
-  sessions: unknown[],
-  answer?: () => { result?: unknown; error?: { message: string } },
-): ZcodeBackend {
-  return {
-    isDead: false,
-    request: async (_id: number, method: string) => {
-      if (method === "session/list") {
-        return answer ? answer() : { result: { sessions } };
-      }
-      return { error: { message: "unhandled" } };
-    },
-  } as unknown as ZcodeBackend;
-}
-
-/** ISO timestamps listSessions would produce from the given ms epochs. */
-function fixture(n: number): Array<{ sessionId: string; title: string; updatedAt: number }> {
-  return Array.from({ length: n }, (_, i) => ({
-    sessionId: `sess_${String(i).padStart(3, "0")}`,
-    title: `work ${i}`,
-    updatedAt: 1_000 + i,
+function historyFixture() {
+  const rows = Array.from({ length: 52 }, (_, i) => ({
+    sessionId: `sid-${String(i).padStart(2, "0")}`,
+    workspace: { workspacePath: WORKSPACE },
+    // The tie spans both the backend's default cutoff and an HTTP page boundary.
+    updatedAt: 1_700_000_000_000 - (i >= 48 && i <= 50 ? 48 : i),
   }));
+  const request = vi.fn(async (id: number, method: string, params: Record<string, unknown>) => {
+    expect(method).toBe("session/list");
+    expect(params.workspace).toEqual({ workspacePath: WORKSPACE, workspaceKey: WORKSPACE });
+    const limit = (params.limit as number | undefined) ?? 50;
+    return { id, result: { sessions: rows.slice(0, limit) } };
+  });
+  const server = new ZcodeAcpServer();
+  onTestFinished(() => server.dispose());
+  server.sessionCwds.set("project", WORKSPACE);
+  vi.spyOn(server, "ensureBackend").mockResolvedValue({ request } as ZcodeBackend);
+  return { server, request, rows };
 }
 
-describe("session history endpoint", () => {
-  it("excludes sessions this bridge holds live; closed ones list with the row shape", async () => {
-    const server = new ZcodeAcpServer();
-    server.backend = listBackend([
-      { sessionId: "sess_closed", title: "Old work", updatedAt: 800 },
-      { sessionId: "sess_live", title: "Current", updatedAt: 900 },
-    ]);
-    server.registerSession("s-live", "sess_live");
-    server.markSessionActive("s-live");
+async function bootHistory(server: ZcodeAcpServer): Promise<string> {
+  const http = createServer(createSessionListHandler(zcodeBridgeTarget(server)));
+  await once(http.listen(0, "127.0.0.1"), "listening");
+  onTestFinished(() => new Promise<void>((resolve) => http.close(() => resolve())));
+  return `http://127.0.0.1:${(http.address() as AddressInfo).port}/sessions`;
+}
 
-    const res = await fetch(`${await bootList(server)}/sessions`);
-    expect(res.status).toBe(200);
-    const body = (await res.json()) as {
-      sessions: Array<{
-        sessionId: string;
-        title?: string;
-        updatedAt?: string;
-        live: boolean;
-        running: boolean;
-      }>;
-      nextCursor: { before: number; beforeId: string } | null;
-    };
-    // The executing conversation belongs to discovery, not to the resume
-    // surface — offering it here would let a client load it onto a second
-    // bridge (ADR-0015 as amended by ADR-0017).
-    expect(body.sessions.map((s) => s.sessionId)).toEqual(["sess_closed"]);
-    expect(body.sessions[0]).toMatchObject({
-      title: "Old work",
-      // Shape-compat fields: constant false now.
-      live: false,
-      running: false,
-    });
-    expect(typeof body.sessions[0]!.updatedAt).toBe("string");
-    // Fewer rows than the page size — no continuation.
-    expect(body.nextCursor).toBeNull();
-  });
+async function fetchPage(
+  endpoint: string,
+  limit: number,
+  cursor: BridgeHistoryPage["nextCursor"] = null,
+): Promise<BridgeHistoryPage> {
+  const url = new URL(endpoint);
+  url.searchParams.set("limit", String(limit));
+  if (cursor) {
+    url.searchParams.set("before", String(cursor.before));
+    url.searchParams.set("beforeId", cursor.beforeId);
+  }
+  const response = await fetch(url);
+  const body = await response.text();
+  expect(response.status, body).toBe(200);
+  return JSON.parse(body) as BridgeHistoryPage;
+}
 
-  it("hides tombstoned (deleted/archived) sessions before sorting and pagination", async () => {
-    // Delete sess_004 + sess_002: pages must stay DENSE (hidden rows never
-    // occupy a slot) and cursors keep naming the exact next visible row.
-    hiddenMock.ids = new Set(["sess_004", "sess_002"]);
-    const server = new ZcodeAcpServer();
-    server.backend = listBackend(fixture(5));
-    const base = await bootList(server);
-    type Cursor = { before: number; beforeId: string } | null;
+it("lists all native history in timestamp and descending ID order across composite cursors", async () => {
+  const { server, request, rows } = historyFixture();
+  const endpoint = await bootHistory(server);
+  const ordered = [...rows.slice(0, 48), rows[50]!, rows[49]!, rows[48]!, rows[51]!];
+  const limit = 10;
+  let cursor: BridgeHistoryPage["nextCursor"] = null;
 
-    const page1 = (await (await fetch(`${base}/sessions?limit=2`)).json()) as {
-      sessions: Array<{ sessionId: string }>;
-      nextCursor: Cursor;
-    };
-    expect(page1.sessions.map((s) => s.sessionId)).toEqual(["sess_003", "sess_001"]);
-    expect(page1.nextCursor).toEqual({ before: 1_001, beforeId: "sess_001" });
-
-    const page2 = (await (
-      await fetch(
-        `${base}/sessions?limit=2&before=${page1.nextCursor!.before}&beforeId=${page1.nextCursor!.beforeId}`,
-      )
-    ).json()) as { sessions: Array<{ sessionId: string }>; nextCursor: Cursor };
-    expect(page2.sessions.map((s) => s.sessionId)).toEqual(["sess_000"]);
-    expect(page2.nextCursor).toBeNull();
-  });
-
-  it("filters executing sessions BEFORE windowing, so pages stay dense", async () => {
-    // Regression: excluding after the slice would burn page slots on hidden
-    // rows and strand cursor positions. The live row is dropped pre-sort, so
-    // limit=1 serves the newest RESUMABLE row and the cursor chains on.
-    const server = new ZcodeAcpServer();
-    server.backend = listBackend([
-      { sessionId: "sess_old", title: "old", updatedAt: 800 },
-      { sessionId: "sess_mid", title: "mid", updatedAt: 850 },
-      { sessionId: "sess_busy", title: "busy", updatedAt: 900 },
-    ]);
-    server.registerSession("s-busy", "sess_busy");
-    server.markSessionActive("s-busy");
-    const base = await bootList(server);
-    type Body = {
-      sessions: Array<{ sessionId: string }>;
-      nextCursor: { before: number; beforeId: string } | null;
-    };
-
-    const page1 = (await (await fetch(`${base}/sessions?limit=1`)).json()) as Body;
-    expect(page1.sessions.map((s) => s.sessionId)).toEqual(["sess_mid"]);
-    expect(page1.nextCursor).toEqual({ before: 850, beforeId: "sess_mid" });
-
-    const page2 = (await (
-      await fetch(
-        `${base}/sessions?limit=1&before=${page1.nextCursor!.before}&beforeId=${page1.nextCursor!.beforeId}`,
-      )
-    ).json()) as Body;
-    expect(page2.sessions.map((s) => s.sessionId)).toEqual(["sess_old"]);
-    expect(page2.nextCursor).toBeNull();
-  });
+  for (let start = 0; start < ordered.length; start += limit) {
+    const page = await fetchPage(endpoint, limit, cursor);
+    const expected = ordered.slice(start, start + limit);
+    expect(page.sessions.map((row) => row.sessionId)).toEqual(expected.map((row) => row.sessionId));
+    const last = expected.at(-1)!;
+    expect(page.nextCursor).toEqual(
+      start + limit < ordered.length ? { before: last.updatedAt, beforeId: last.sessionId } : null,
+    );
+    cursor = page.nextCursor;
+  }
+  expect(request).toHaveBeenCalledTimes(Math.ceil(ordered.length / limit));
 });
 
-// ---------- workflowActivity join (desktop task-row parity) ----------
+it("lists both older resumable sessions one per page when the first 50 are live or running", async () => {
+  const { server, request, rows } = historyFixture();
+  for (const row of rows.slice(0, 49)) {
+    const acpSid = `acp-${row.sessionId}`;
+    server.registerSession(acpSid, row.sessionId);
+    server.markSessionActive(acpSid);
+  }
+  server.pendingTurns.set("turn", { zcodeSid: rows[49]!.sessionId, cancelled: false });
+  const endpoint = await bootHistory(server);
+  const first = await fetchPage(endpoint, 1);
+  expect(first.sessions.map((row) => row.sessionId)).toEqual([rows[50]!.sessionId]);
+  expect(first.nextCursor).toEqual({ before: rows[50]!.updatedAt, beforeId: rows[50]!.sessionId });
 
-describe("session history — workflowActivity", () => {
-  it("rows carry running count + newest run joined from the journal's newest window", async () => {
-    const server = new ZcodeAcpServer();
-    server.backendWorkflowGate = Promise.resolve({
-      mode: "alwaysOn",
-      enabled: true,
-      source: "override",
-    } satisfies import("../src/config/workflow-gate.js").WorkflowGate);
-    server.backend = {
-      isDead: false,
-      request: async (_id: number, method: string) => {
-        if (method === "session/list") {
-          return {
-            result: {
-              sessions: [
-                { sessionId: "sess_wf", title: "Runner", updatedAt: 900 },
-                { sessionId: "sess_plain", title: "Plain", updatedAt: 800 },
-              ],
-            },
-          };
-        }
-        if (method === "workflows/runs") {
-          return {
-            result: {
-              runs: [
-                // Out of order on purpose: `last` is picked by updatedAt, not
-                // arrival order.
-                { runId: "r2", parentSessionId: "sess_wf", status: "completed", updatedAt: 4000 },
-                {
-                  runId: "r1",
-                  parentSessionId: "sess_wf",
-                  status: "running",
-                  updatedAt: 5000,
-                  name: "deploy",
-                },
-              ],
-            },
-          };
-        }
-        return { error: { message: "unhandled" } };
-      },
-    } as unknown as ZcodeBackend;
+  const second = await fetchPage(endpoint, 1, first.nextCursor);
+  expect(second.sessions.map((row) => row.sessionId)).toEqual([rows[51]!.sessionId]);
+  expect(second.nextCursor).toBeNull();
+  expect(request).toHaveBeenCalledTimes(2);
+});
 
-    const res = await fetch(`${await bootList(server)}/sessions`);
-    expect(res.status).toBe(200);
-    const body = (await res.json()) as {
-      sessions: Array<{
-        sessionId: string;
-        workflowActivity?: { active: number; last?: { status: string } };
-      }>;
-    };
-    expect(body.sessions.find((s) => s.sessionId === "sess_wf")!.workflowActivity).toMatchObject({
-      active: 1,
-      last: { status: "running", updatedAt: 5000, name: "deploy" },
-    });
-    expect(
-      body.sessions.find((s) => s.sessionId === "sess_plain")!.workflowActivity,
-    ).toBeUndefined();
+it("leaves the backend limit omitted for an ordinary ACP V1 session listing", async () => {
+  const { server, request } = historyFixture();
+  const response = await listSessions(server, { cwd: WORKSPACE });
+  expect(response.sessions).toHaveLength(50);
+  expect(request).toHaveBeenCalledTimes(1);
+  expect(request.mock.calls[0]![2]).not.toHaveProperty("limit");
+});
+
+it("marks archived rows per engine and sees another bridge's rewrite on the next page", async () => {
+  writeRawArchiveStore(
+    JSON.stringify({ archived: ["sid-01", "sid-03", "pi:sid-02", "antigravity:sid-04"] }),
+  );
+  const { server } = historyFixture();
+  const endpoint = await bootHistory(server);
+  const flags = async () =>
+    (await fetchPage(endpoint, 10)).sessions.slice(0, 5).map((s) => [s.sessionId, s.archived]);
+
+  expect(await flags()).toEqual([
+    ["sid-00", false],
+    ["sid-01", true],
+    ["sid-02", false],
+    ["sid-03", true],
+    ["sid-04", false],
+  ]);
+
+  // Another bridge rewrites the shared file between requests.
+  writeRawArchiveStore(JSON.stringify({ archived: ["sid-00"] }));
+  expect(await flags()).toEqual([
+    ["sid-00", true],
+    ["sid-01", false],
+    ["sid-02", false],
+    ["sid-03", false],
+    ["sid-04", false],
+  ]);
+});
+
+it("never archives an empty id, falls back to unarchived on a corrupt store, and answers an empty page past the end", async () => {
+  const rows = [
+    { sessionId: "sid-live", workspace: { workspacePath: WORKSPACE }, updatedAt: 4_000 },
+    { sessionId: "sid-ok", workspace: { workspacePath: WORKSPACE }, updatedAt: 3_000 },
+    { sessionId: "sid-other", workspace: { workspacePath: WORKSPACE }, updatedAt: 2_000 },
+    { sessionId: "", workspace: { workspacePath: WORKSPACE }, updatedAt: 1_000 },
+  ];
+  const request = vi.fn(async (id: number, method: string) => {
+    expect(method).toBe("session/list");
+    return { id, result: { sessions: rows } };
   });
+  const server = new ZcodeAcpServer();
+  onTestFinished(() => server.dispose());
+  server.sessionCwds.set("project", WORKSPACE);
+  server.registerSession("acp-live", "sid-live");
+  server.markSessionActive("acp-live");
+  vi.spyOn(server, "ensureBackend").mockResolvedValue({ request } as unknown as ZcodeBackend);
+  const endpoint = await bootHistory(server);
 
-  it("gate off degrades silently — the page still answers, rows carry no field", async () => {
-    const server = new ZcodeAcpServer();
-    server.backendWorkflowGate = Promise.resolve({
-      mode: "disabled",
-      enabled: false,
-      source: "remote",
-    } satisfies import("../src/config/workflow-gate.js").WorkflowGate);
-    server.backend = listBackend([{ sessionId: "sess_x", title: "X", updatedAt: 100 }]);
+  // An empty id in the store must never mark the empty-id row archived; the live session stays excluded.
+  writeRawArchiveStore(JSON.stringify({ archived: ["", "sid-ok"] }));
+  const page = await fetchPage(endpoint, 10);
+  expect(page.sessions.map((s) => ({ id: s.sessionId, archived: s.archived }))).toEqual([
+    { id: "sid-ok", archived: true },
+    { id: "sid-other", archived: false },
+    { id: "", archived: false },
+  ]);
 
-    const res = await fetch(`${await bootList(server)}/sessions`);
-    expect(res.status).toBe(200);
-    const body = (await res.json()) as {
-      sessions: Array<{ sessionId: string; workflowActivity?: unknown }>;
-    };
-    expect(body.sessions[0]!.workflowActivity).toBeUndefined();
-  });
+  // A corrupt store falls back to unarchived rows.
+  writeRawArchiveStore("{corrupt");
+  const fallback = await fetchPage(endpoint, 10);
+  expect(fallback.sessions.map((s) => ({ id: s.sessionId, archived: s.archived }))).toEqual([
+    { id: "sid-ok", archived: false },
+    { id: "sid-other", archived: false },
+    { id: "", archived: false },
+  ]);
+
+  const empty = await fetchPage(endpoint, 10, { before: 1, beforeId: "sid-00" });
+  expect(empty.sessions).toEqual([]);
+  expect(empty.nextCursor).toBeNull();
+});
+
+it("sorts tied and invalid/missing updatedAt deterministically across composite and bare cursors", async () => {
+  const tiedIso = "2026-12-15T08:00:00.000Z";
+  const tiedMs = Date.parse(tiedIso);
+  const newerIso = "2026-12-15T09:00:00.000Z";
+  const newerMs = Date.parse(newerIso);
+
+  const syntheticRows: Array<{
+    sessionId: string;
+    cwd: string;
+    title?: string;
+    updatedAt?: string | null;
+  }> = [
+    // Mix order deliberately so sorting must arrange everything cleanly.
+    { sessionId: "inv-b", cwd: WORKSPACE, updatedAt: "not-a-date" },
+    { sessionId: "tied-05", cwd: WORKSPACE, updatedAt: tiedIso },
+    { sessionId: "inv-d", cwd: WORKSPACE, updatedAt: undefined },
+    { sessionId: "newer-a", cwd: WORKSPACE, updatedAt: newerIso },
+    { sessionId: "inv-a", cwd: WORKSPACE, updatedAt: "" },
+    { sessionId: "inv-c", cwd: WORKSPACE, updatedAt: null },
+    ...Array.from({ length: 24 }, (_, i) => ({
+      sessionId: `tied-${String(i === 5 ? 24 : i).padStart(2, "0")}`,
+      cwd: WORKSPACE,
+      updatedAt: tiedIso,
+    })),
+  ];
+
+  listSessionsHook.override = async () => ({ sessions: syntheticRows });
+  const server = new ZcodeAcpServer();
+  onTestFinished(() => server.dispose());
+  server.sessionCwds.set("project", WORKSPACE);
+  const endpoint = await bootHistory(server);
+
+  // Expected total order: newer-a, then tied-24..tied-00 (descending ID), then inv-d..inv-a (all 0ms, descending ID).
+  const expectedIds = [
+    "newer-a",
+    ...Array.from({ length: 25 }, (_, i) => `tied-${String(24 - i).padStart(2, "0")}`),
+    "inv-d",
+    "inv-c",
+    "inv-b",
+    "inv-a",
+  ];
+
+  const collected: string[] = [];
+  let cursor: BridgeHistoryPage["nextCursor"] = null;
+  let pages = 0;
+  do {
+    const page = await fetchPage(endpoint, 7, cursor);
+    collected.push(...page.sessions.map((s) => s.sessionId));
+    cursor = page.nextCursor;
+    pages += 1;
+    // Page 1 ends inside the tied millisecond; page 4 ends inside the 0ms invalid/missing group.
+    if (pages === 1) {
+      expect(page.nextCursor).toEqual({ before: tiedMs, beforeId: "tied-19" });
+    }
+    if (pages === 4) {
+      expect(page.nextCursor).toEqual({ before: 0, beforeId: "inv-c" });
+    }
+  } while (cursor !== null);
+
+  expect(collected).toEqual(expectedIds);
+
+  // Bare ?before=<ms> without beforeId conservatively drops rows tied at that millisecond.
+  const bareUrl = new URL(endpoint);
+  bareUrl.searchParams.set("limit", "10");
+  bareUrl.searchParams.set("before", String(tiedMs));
+  const bareResp = await fetch(bareUrl);
+  expect(bareResp.status).toBe(200);
+  const barePage = (await bareResp.json()) as BridgeHistoryPage;
+  expect(barePage.sessions.map((s) => s.sessionId)).toEqual(["inv-d", "inv-c", "inv-b", "inv-a"]);
+  expect(barePage.nextCursor).toBeNull();
+
+  // Bare ?before=<newerMs> skips newer-a and starts at tied-24.
+  const bareNewerUrl = new URL(endpoint);
+  bareNewerUrl.searchParams.set("limit", "2");
+  bareNewerUrl.searchParams.set("before", String(newerMs));
+  const bareNewerResp = await fetch(bareNewerUrl);
+  expect(bareNewerResp.status).toBe(200);
+  const bareNewerPage = (await bareNewerResp.json()) as BridgeHistoryPage;
+  expect(bareNewerPage.sessions.map((s) => s.sessionId)).toEqual(["tied-24", "tied-23"]);
+  expect(bareNewerPage.nextCursor).toEqual({ before: tiedMs, beforeId: "tied-23" });
 });
