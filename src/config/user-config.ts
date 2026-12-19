@@ -269,6 +269,19 @@ export interface MemoryUserConfig {
   enabled?: boolean;
 }
 
+/** The `computerUse` section: Computer Use (the official plugin) for bridge sessions. */
+export interface ComputerUseUserConfig {
+  /**
+   * true = the backend is handed a standalone Computer Use broker (default
+   * false). The CLI mints one only when it runs interactively; a protocol
+   * client such as this bridge has to supply the pair, and without it every
+   * session reports Computer Use unavailable. Off by default because the
+   * standalone broker has no UI: a session that does not ask before a tool
+   * call does not ask before an action on the desktop either.
+   */
+  enabled?: boolean;
+}
+
 /** One launchable ACP v1 stdio agent (`backends` section, ADR-0040). */
 export interface BackendSpawnUserConfig {
   /** Executable, resolved through the bridge's PATH — never a shell command. */
@@ -315,6 +328,7 @@ export interface UserConfig {
   subagents?: SubagentsUserConfig;
   delete?: DeleteUserConfig;
   memory?: MemoryUserConfig;
+  computerUse?: ComputerUseUserConfig;
   backends?: BackendsUserConfig;
 }
 
@@ -563,6 +577,16 @@ export function loadUserConfig(env: NodeJS.ProcessEnv = process.env): UserConfig
     return m;
   });
 
+  result.computerUse = parseSection(parsed, "computerUse", file, (body, label) => {
+    const c: ComputerUseUserConfig = {};
+    const enabled = body["enabled"];
+    if (enabled !== undefined) {
+      if (typeof enabled === "boolean") c.enabled = enabled;
+      else warn(`config: ${label}.enabled=${JSON.stringify(enabled)} is not a boolean — ignoring`);
+    }
+    return c;
+  });
+
   result.push = parseSection(parsed, "push", file, (body, label) => {
     const p: PushUserConfig = {};
     if (body["enabled"] === undefined) {
@@ -710,6 +734,18 @@ export function projectMemoryEnabled(env: NodeJS.ProcessEnv = process.env): bool
   const fromFile = loadUserConfig(env).memory?.enabled;
   if (fromFile !== undefined) return fromFile;
   const v = (env.ZCODE_ACP_MEMORY_ENABLED ?? "").trim().toLowerCase();
+  return v === "1" || v === "true";
+}
+
+/**
+ * Whether Computer Use is OPTED IN for bridge sessions: config-file
+ * `computerUse.enabled` > env `ZCODE_ACP_COMPUTER_USE` > default false. Read
+ * LIVE per backend spawn — a fresh spawn picks up a config edit.
+ */
+export function computerUseEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const fromFile = loadUserConfig(env).computerUse?.enabled;
+  if (fromFile !== undefined) return fromFile;
+  const v = (env.ZCODE_ACP_COMPUTER_USE ?? "").trim().toLowerCase();
   return v === "1" || v === "true";
 }
 

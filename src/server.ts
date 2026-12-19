@@ -28,10 +28,11 @@ import {
   readProjectSandboxConfig,
   sandboxActive,
 } from "./backend/sandbox.js";
+import { standaloneComputerUseEnv } from "./backend/computer-use.js";
 import { clearClosedSessionIds } from "./closed-sessions.js";
 import { desktopBundleAtLeast, rewindBundleSupported } from "./config/deferred-probe-capability.js";
 import { resolveOfficialZCodeBaseUrl } from "./config/official-mcp-auth.js";
-import { loadUserConfig, projectMemoryEnabled } from "./config/user-config.js";
+import { computerUseEnabled, loadUserConfig, projectMemoryEnabled } from "./config/user-config.js";
 import {
   captureGate,
   ensureWorkflowPolicyPushed,
@@ -884,6 +885,11 @@ export class ZcodeAcpServer {
       // inherited value; this writes only the trusted ZCode domain).
       ZCODE_BASE_URL: resolveOfficialZCodeBaseUrl(),
     };
+    // Computer Use is an explicit opt-in (`computerUse.enabled` in the user
+    // config, ZCODE_ACP_COMPUTER_USE): a protocol-driven backend gets no
+    // broker of its own, so the bridge hands over the standalone pair. Read
+    // at spawn like the memory opt-in below.
+    if (computerUseEnabled()) Object.assign(env, standaloneComputerUseEnv(env));
     let argv = resolveZcodeCommand({ catalogProbe: this.catalogProbe });
     if (this.catalogProbe) {
       const { boundDeferredProbeCommand } = await import("./config/deferred-probe-capability.js");
