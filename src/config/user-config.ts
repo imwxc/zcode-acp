@@ -282,6 +282,20 @@ export interface ComputerUseUserConfig {
   enabled?: boolean;
 }
 
+/** The `sessionControl` section: the model's session tools (ListSessions, ReadSession, …). */
+export interface SessionControlUserConfig {
+  /**
+   * true = the bridge answers `appControlEnabled: true` in the runtime-
+   * preferences handshake and serves the read half of the appControl protocol
+   * (default false). That hands a session the model-facing session tools —
+   * and it is what makes a `#sess_…` reference in a prompt mean something:
+   * the backend injects its "the user referenced prior session(s)" reminder
+   * only for a session that has session control. Off by default because the
+   * tool family is registered whole: the nine write methods stay refused.
+   */
+  enabled?: boolean;
+}
+
 /** One launchable ACP v1 stdio agent (`backends` section, ADR-0040). */
 export interface BackendSpawnUserConfig {
   /** Executable, resolved through the bridge's PATH — never a shell command. */
@@ -329,6 +343,7 @@ export interface UserConfig {
   delete?: DeleteUserConfig;
   memory?: MemoryUserConfig;
   computerUse?: ComputerUseUserConfig;
+  sessionControl?: SessionControlUserConfig;
   backends?: BackendsUserConfig;
 }
 
@@ -587,6 +602,16 @@ export function loadUserConfig(env: NodeJS.ProcessEnv = process.env): UserConfig
     return c;
   });
 
+  result.sessionControl = parseSection(parsed, "sessionControl", file, (body, label) => {
+    const s: SessionControlUserConfig = {};
+    const enabled = body["enabled"];
+    if (enabled !== undefined) {
+      if (typeof enabled === "boolean") s.enabled = enabled;
+      else warn(`config: ${label}.enabled=${JSON.stringify(enabled)} is not a boolean — ignoring`);
+    }
+    return s;
+  });
+
   result.push = parseSection(parsed, "push", file, (body, label) => {
     const p: PushUserConfig = {};
     if (body["enabled"] === undefined) {
@@ -746,6 +771,18 @@ export function computerUseEnabled(env: NodeJS.ProcessEnv = process.env): boolea
   const fromFile = loadUserConfig(env).computerUse?.enabled;
   if (fromFile !== undefined) return fromFile;
   const v = (env.ZCODE_ACP_COMPUTER_USE ?? "").trim().toLowerCase();
+  return v === "1" || v === "true";
+}
+
+/**
+ * Whether session control is OPTED IN for bridge sessions: config-file
+ * `sessionControl.enabled` > env `ZCODE_ACP_SESSION_CONTROL` > default false.
+ * Read LIVE per backend spawn — a fresh spawn picks up a config edit.
+ */
+export function sessionControlEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const fromFile = loadUserConfig(env).sessionControl?.enabled;
+  if (fromFile !== undefined) return fromFile;
+  const v = (env.ZCODE_ACP_SESSION_CONTROL ?? "").trim().toLowerCase();
   return v === "1" || v === "true";
 }
 

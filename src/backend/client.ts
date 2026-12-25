@@ -22,6 +22,9 @@ import type { ZcodeEvent, ZcodeLifecycleSnapshot } from "./types.js";
 // paths keep working.
 export type { EventListener, ServerRequest } from "./adapter.js";
 
+/** Method prefix of the backend's session-control requests (handlers/app-control.ts). */
+export const APP_CONTROL_PREFIX = "appControl/";
+
 export class ZcodeBackend extends JsonRpcChild {
   readonly capabilities: BackendCapabilities = backendCapabilities("zcode");
 
@@ -94,6 +97,23 @@ export class ZcodeBackend extends JsonRpcChild {
    * itself predates 4.0 — every schema the bridge serves accepts it.
    */
   memoryEnabled?: boolean;
+
+  /**
+   * Value for `appControlEnabled` in the runtime-preferences reply; undefined =
+   * omitted. true attaches session control to the session: the model gets the
+   * session tools (ListSessions, ReadSession, …) and a `#sess_…` reference in
+   * a prompt turns into the backend's referenced-session reminder. The tools
+   * call back as `appControl/*` requests — see handlers/app-control.ts.
+   */
+  appControlEnabled?: boolean;
+
+  /**
+   * Arrival-time responder for `appControl/*`: the backend asks while a session
+   * tool is executing inside a turn. These frames carry `callerSessionId`, not
+   * `sessionId`, so the turn loops cannot route them — they must be answered
+   * where they land. Wired by ZcodeAcpServer.wireBackendHooks.
+   */
+  appControlResponder?: (req: ServerRequest) => void;
 
   constructor(argv: string[], env: NodeJS.ProcessEnv, sanitizeWatchdog = false) {
     super({
@@ -177,6 +197,7 @@ export class ZcodeBackend extends JsonRpcChild {
       this.sendReply(req.id, {
         nativeSearchEnhancementsEnabled: false,
         memoryEnabled: this.memoryEnabled === true,
+        ...(this.appControlEnabled === true ? { appControlEnabled: true } : {}),
         askUserQuestionAutoResolutionEnabled: false,
         ...(this.agentAlwaysBackgroundEnabled !== undefined
           ? { agentAlwaysBackgroundEnabled: this.agentAlwaysBackgroundEnabled }
@@ -218,6 +239,10 @@ export class ZcodeBackend extends JsonRpcChild {
     ) {
       // Answer official MCP identity-header requests at frame arrival so
       // plugin connect and tool discovery never stall.
+      return true;
+    }
+    if (req.method.startsWith(APP_CONTROL_PREFIX) && this.appControlResponder) {
+      this.appControlResponder(req);
       return true;
     }
     return false;

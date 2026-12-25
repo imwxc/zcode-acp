@@ -233,6 +233,8 @@ export interface ZcodeProjection {
 export interface ZcodeMessage {
   info: {
     id?: string;
+    /** The 3.18+ wire shape of `session/messages` names the id this way instead. */
+    messageId?: string;
     role: "user" | "assistant" | "system";
     /** The model selection an assistant message ran on (the App's row model). */
     model?: { providerId?: string; modelId?: string; options?: { reasoningLevel?: string } };

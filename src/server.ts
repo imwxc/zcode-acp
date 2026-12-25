@@ -32,7 +32,12 @@ import { standaloneComputerUseEnv } from "./backend/computer-use.js";
 import { clearClosedSessionIds } from "./closed-sessions.js";
 import { desktopBundleAtLeast, rewindBundleSupported } from "./config/deferred-probe-capability.js";
 import { resolveOfficialZCodeBaseUrl } from "./config/official-mcp-auth.js";
-import { computerUseEnabled, loadUserConfig, projectMemoryEnabled } from "./config/user-config.js";
+import {
+  computerUseEnabled,
+  loadUserConfig,
+  projectMemoryEnabled,
+  sessionControlEnabled,
+} from "./config/user-config.js";
 import {
   captureGate,
   ensureWorkflowPolicyPushed,
@@ -46,6 +51,7 @@ import {
   startAppSessionMirror,
   stopAppSessionMirror,
 } from "./app-session-mirror.js";
+import { answerAppControl } from "./handlers/app-control.js";
 import { BackgroundTaskListener } from "./handlers/background-tasks.js";
 import { failBackendCompactions, settleCompaction } from "./handlers/compaction.js";
 import { emitSessionTurnState, enqueueSessionSend, TURN_STATE_METHODS } from "./handlers/io.js";
@@ -992,6 +998,14 @@ export class ZcodeAcpServer {
     // fixed per runtime; the next respawn (sandbox restart, eviction) picks
     // up a config edit. The key predates 4.0 — no version gate needed.
     backend.memoryEnabled = projectMemoryEnabled();
+    // Session control is an opt-in too (`sessionControl.enabled`): the
+    // preferences answer carries `appControlEnabled`, and the backend's
+    // `appControl/*` calls are answered where they land — the turn loops
+    // cannot route a frame that names its caller instead of its session.
+    backend.appControlEnabled = sessionControlEnabled();
+    backend.appControlResponder = (req) => {
+      void answerAppControl(this, backend, req);
+    };
     // Answer the provider runtime-headers handshake the moment it ARRIVES:
     // the backend asks before every model request on a zhipu-account provider,
     // and outside a turn loop (compact's internal turn, session/goal set) the

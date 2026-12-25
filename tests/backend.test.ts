@@ -379,6 +379,60 @@ describe("ZcodeBackend reader routing (unit)", () => {
     b.close();
   });
 
+  it("reports appControlEnabled in the preferences reply only when opted in", () => {
+    const optedIn = makeRoutingSubject();
+    optedIn.appControlEnabled = true;
+    const optedWrites = captureWrites(optedIn);
+    optedIn.route({
+      id: "server-5",
+      method: "session/requestRuntimePreferences",
+      params: { sessionId: "sess_x" },
+    });
+    expect(optedWrites.frames().find((f) => f["id"] === "server-5")?.["result"]).toMatchObject({
+      appControlEnabled: true,
+    });
+    optedIn.close();
+
+    const off = makeRoutingSubject();
+    const offWrites = captureWrites(off);
+    off.route({
+      id: "server-6",
+      method: "session/requestRuntimePreferences",
+      params: { sessionId: "sess_x" },
+    });
+    expect(offWrites.frames().find((f) => f["id"] === "server-6")?.["result"]).not.toHaveProperty(
+      "appControlEnabled",
+    );
+    off.close();
+  });
+
+  it("hands appControl frames to the responder at arrival instead of queueing them", () => {
+    const b = makeRoutingSubject();
+    const responder = vi.fn();
+    b.appControlResponder = responder;
+    b.route({
+      id: "ctl-1",
+      method: "appControl/readSession",
+      params: {
+        callerSessionId: "sess_x",
+        callId: "call-1",
+        input: { sessionId: "sess_y", view: "messages" },
+      },
+    });
+    expect(responder).toHaveBeenCalledWith({
+      id: "ctl-1",
+      method: "appControl/readSession",
+      params: {
+        callerSessionId: "sess_x",
+        callId: "call-1",
+        input: { sessionId: "sess_y", view: "messages" },
+      },
+    });
+    // The frames name a caller, not a session: no turn loop could ever route one.
+    expect(b.pollServerRequests()).toHaveLength(0);
+    b.close();
+  });
+
   it("still queues other server→client requests untouched", () => {
     const b = makeRoutingSubject();
     b.route({

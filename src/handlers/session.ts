@@ -693,7 +693,7 @@ async function syncProviderRegistry(server: ZcodeAcpServer, cwd: string): Promis
 }
 
 /** Convert a millisecond timestamp to ISO 8601 (for session list). */
-function toIso(ms: number | undefined): string | undefined {
+export function toIso(ms: number | undefined): string | undefined {
   if (typeof ms !== "number") return undefined;
   return new Date(ms).toISOString();
 }
