@@ -7,8 +7,9 @@
  * behavior under test, a fake store would only assert itself.
  */
 
-import { mkdirSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import type { DatabaseSync as SQLite } from "node:sqlite";
 
@@ -20,6 +21,7 @@ const { DatabaseSync } = createRequire(import.meta.url)(
 
 import type { ZcodeBackend } from "../src/backend/client.js";
 import type { ZcodeMessage } from "../src/backend/types.js";
+import { sessionControlEnabled } from "../src/config/user-config.js";
 import { answerAppControl } from "../src/handlers/app-control.js";
 import type { ZcodeAcpServer } from "../src/server.js";
 import { ZCODE_CREDS_PATH } from "../src/utils.js";
@@ -28,6 +30,8 @@ const WORKSPACE = "/test/project-app-control";
 const CALLER = "sess_caller";
 const INDEX_PATH = path.join(path.dirname(ZCODE_CREDS_PATH), "tasks-index.sqlite");
 const T0 = 1_797_000_000_000;
+// `session/list` answers the most recent sessions, 50 unless told otherwise.
+const BACKEND_DEFAULT_LIST_LIMIT = 50;
 
 function removeIndexFiles(): void {
   for (const file of [INDEX_PATH, `${INDEX_PATH}-wal`, `${INDEX_PATH}-shm`]) {
@@ -96,6 +100,7 @@ function makeSubject(rows: BackendSessionRow[], histories: Record<string, ZcodeM
           result: {
             sessions: rows
               .filter((row) => wanted === undefined || wanted.has(row.sessionId))
+              .slice(0, Number(params.limit ?? BACKEND_DEFAULT_LIST_LIMIT))
               .map((row) => ({
                 sessionId: row.sessionId,
                 ...(row.title !== undefined ? { title: row.title } : {}),
@@ -112,6 +117,10 @@ function makeSubject(rows: BackendSessionRow[], histories: Record<string, ZcodeM
         const cursorIndex = params.afterMessageId
           ? all.findIndex((message) => message.info.messageId === params.afterMessageId)
           : -1;
+        // A forward cursor it no longer holds is refused, not read as the first page.
+        if (params.afterMessageId && cursorIndex < 0) {
+          return { id, error: { message: "Message cursor is no longer available" } };
+        }
         const start = cursorIndex >= 0 ? cursorIndex + 1 : 0;
         return { id, result: { messages: all.slice(start, start + Number(params.limit)) } };
       }
@@ -198,10 +207,34 @@ describe("appControl/listSessions", () => {
         },
       },
     });
-    // One listing, scoped to the caller's workspace.
+    // One listing, scoped to the caller's workspace and not cut to the backend's default window.
     expect(subject.calls).toEqual([
-      { method: "session/list", params: { workspace: expect.anything() } },
+      {
+        method: "session/list",
+        params: { workspace: expect.anything(), limit: Number.MAX_SAFE_INTEGER },
+      },
     ]);
+  });
+
+  it("searches and pages past the backend's default window of the most recent sessions", async () => {
+    const count = BACKEND_DEFAULT_LIST_LIMIT + 10;
+    // Most recent first, the order the backend answers in.
+    const rows = Array.from({ length: count }, (_, index) => ({
+      sessionId: `sess_${index}`,
+      title: index === count - 1 ? "oldest" : `session ${index}`,
+    }));
+    const subject = makeSubject(rows);
+    const byTitle = (await ask(subject, "listSessions", { query: "oldest" })) as {
+      result: { sessions: Array<{ session: { sessionId: string } }> };
+    };
+    expect(byTitle.result.sessions.map((session) => session.session.sessionId)).toEqual([
+      `sess_${count - 1}`,
+    ]);
+    subject.replies.length = 0;
+    const firstPage = (await ask(subject, "listSessions", {
+      limit: BACKEND_DEFAULT_LIST_LIMIT,
+    })) as { result: { nextCursor?: string } };
+    expect(firstPage.result.nextCursor).toBe(`offset:${BACKEND_DEFAULT_LIST_LIMIT}`);
   });
 
   it("filters by title and pages by offset", async () => {
@@ -227,11 +260,12 @@ describe("appControl/listSessions", () => {
     expect(second.result).not.toHaveProperty("nextCursor");
   });
 
-  it("refuses what it cannot honor: a project filter, archived-only search, an invented cursor", async () => {
+  it("refuses what it cannot honor: a project filter, archived modes other than exclude, an invented cursor", async () => {
     const subject = makeSubject([{ sessionId: "sess_a" }]);
     for (const [input, code] of [
       [{ project: { kind: "app", projectId: "p1" } }, "invalid_input"],
       [{ archived: "only" }, "unavailable"],
+      [{ archived: "include" }, "unavailable"],
       [{ cursor: "page-2" }, "invalid_input"],
     ] as const) {
       subject.replies.length = 0;
@@ -298,7 +332,7 @@ describe("appControl/readSession", () => {
         view: "messages",
         session: refOf("sess_a", "/test/other"),
         messages: [
-          { id: "m1", role: "user", text: "看看 这段" },
+          { id: "m1", role: "user", text: "看看\n这段" },
           { id: "m2", role: "assistant", text: "done" },
         ],
         nextCursor: "m2",
@@ -332,12 +366,21 @@ describe("appControl/readSession", () => {
     });
   });
 
-  it("refuses a cursor that is not a message id", async () => {
+  it("reports a cursor the backend no longer holds as unavailable, with the cause", async () => {
     const subject = makeSubject([{ sessionId: "sess_a" }], { sess_a: messages });
     expect(
-      await ask(subject, "readSession", { sessionId: "sess_a", view: "messages", cursor: 7 }),
-    ).toMatchObject({ ok: false, error: { code: "invalid_input" } });
-    expect(subject.calls.map((call) => call.method)).toEqual(["session/list"]);
+      await ask(subject, "readSession", {
+        sessionId: "sess_a",
+        view: "messages",
+        cursor: "m-gone",
+      }),
+    ).toEqual({
+      ok: false,
+      error: {
+        code: "unavailable",
+        message: "session/messages failed: Message cursor is no longer available",
+      },
+    });
   });
 
   it("accepts the id spelled out as a session reference", async () => {
@@ -349,8 +392,9 @@ describe("appControl/readSession", () => {
     expect(reply.result.messages).toEqual([{ id: "m3", role: "user", text: "third" }]);
   });
 
-  it("answers view=summary without reading the history", async () => {
-    const subject = makeSubject([{ sessionId: "sess_a", title: "旧的会话", updatedAt: T0 }]);
+  it("answers view=summary under the rename overlay, without reading the history", async () => {
+    seedIndex([{ taskId: "sess_a", renamed: "用户改过的标题" }]);
+    const subject = makeSubject([{ sessionId: "sess_a", title: "后端标题", updatedAt: T0 }]);
     const server = subject.server as unknown as { pendingTurns: Map<string, { zcodeSid: string }> };
     server.pendingTurns.set("t1", { zcodeSid: "sess_a" });
     expect(await ask(subject, "readSession", { sessionId: "sess_a", view: "summary" })).toEqual({
@@ -359,7 +403,7 @@ describe("appControl/readSession", () => {
         view: "summary",
         summary: {
           session: refOf("sess_a"),
-          title: "旧的会话",
+          title: "用户改过的标题",
           status: "running",
           availableActions: ["readSession"],
           updatedAt: new Date(T0).toISOString(),
@@ -367,6 +411,19 @@ describe("appControl/readSession", () => {
       },
     });
     expect(subject.calls.map((call) => call.method)).toEqual(["session/list"]);
+  });
+
+  it("refuses a session the App deleted while the backend still lists it", async () => {
+    seedIndex([{ taskId: "sess_a", deleted: 1 }]);
+    const subject = makeSubject([{ sessionId: "sess_a" }], { sess_a: [messages[2]!] });
+    expect(await ask(subject, "readSession", { sessionId: "sess_a", view: "messages" })).toEqual({
+      ok: false,
+      error: {
+        code: "invalid_input",
+        message: "No session sess_a: deleted, or never created in this ZCode",
+      },
+    });
+    expect(subject.calls).toEqual([]);
   });
 
   it("refuses an id the backend no longer lists, without touching the history", async () => {
@@ -434,6 +491,15 @@ describe("the rest of the appControl family", () => {
     expect(subject.calls).toEqual([]);
   });
 
+  it("refuses a method outside the family the same way, without touching the backend", async () => {
+    const subject = makeSubject([]);
+    expect(await ask(subject, "renameTypo", {})).toEqual({
+      ok: false,
+      error: { code: "unavailable", message: "zcode-acp does not serve renameTypo" },
+    });
+    expect(subject.calls).toEqual([]);
+  });
+
   it("acknowledges a cancel", async () => {
     const subject = makeSubject([]);
     await answerAppControl(subject.server, subject.backend, {
@@ -456,5 +522,40 @@ describe("the rest of the appControl family", () => {
         message: "zcode-acp failed to answer listSessions: index locked",
       },
     });
+  });
+});
+
+describe("sessionControlEnabled", () => {
+  let configRoot = "";
+  const writeConfig = (body: string): NodeJS.ProcessEnv => {
+    const base = path.join(configRoot, "config");
+    mkdirSync(path.join(base, "zcode-acp"), { recursive: true });
+    writeFileSync(path.join(base, "zcode-acp", "config.json"), body, "utf8");
+    return { XDG_CONFIG_HOME: base };
+  };
+
+  beforeEach(() => {
+    configRoot = mkdtempSync(path.join(tmpdir(), "zcode-acp-session-control-"));
+  });
+
+  afterEach(() => {
+    rmSync(configRoot, { recursive: true, force: true });
+  });
+
+  it("is off unless asked for", () => {
+    expect(sessionControlEnabled({ XDG_CONFIG_HOME: configRoot })).toBe(false);
+  });
+
+  it("reads sessionControl.enabled from the user config, which wins over the env", () => {
+    expect(sessionControlEnabled(writeConfig('{"sessionControl":{"enabled":true}}'))).toBe(true);
+    expect(
+      sessionControlEnabled({ XDG_CONFIG_HOME: configRoot, ZCODE_ACP_SESSION_CONTROL: "1" }),
+    ).toBe(true);
+    expect(
+      sessionControlEnabled({
+        ...writeConfig('{"sessionControl":{"enabled":false}}'),
+        ZCODE_ACP_SESSION_CONTROL: "1",
+      }),
+    ).toBe(false);
   });
 });

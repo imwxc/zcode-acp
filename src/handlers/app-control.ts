@@ -8,10 +8,11 @@
  * answered `{ ok: true, result }` or `{ ok: false, error: { code, message } }`.
  *
  * The desktop host answers all twelve methods from its own stores. The bridge
- * serves the three reads off the backend's own `session/list` and — for a
- * history — `session/messages` (behind the ACP listing's tombstone and rename
- * overlays) and refuses the rest: a refused call fails that tool call with
- * the message, nothing else.
+ * serves the three reads off the backend's own session store: the listing is
+ * the ACP listing (tombstone and rename overlays included), a read by id asks
+ * `session/list` / `session/messages` for that one session and applies the
+ * same overlays to it. The rest is refused: a refused call fails that tool
+ * call with the message, nothing else.
  */
 
 import { log } from "../utils.js";
@@ -19,6 +20,7 @@ import { APP_CONTROL_PREFIX, type ZcodeBackend } from "../backend/client.js";
 import type { ServerRequest } from "../backend/adapter.js";
 import type { ZcodeListResult, ZcodeMessage } from "../backend/types.js";
 import type { ZcodeAcpServer } from "../server.js";
+import { isTaskDeleted, readTaskTitle } from "../tasks-index.js";
 import { listSessions, toIso } from "./session.js";
 
 const CANCEL_METHOD = `${APP_CONTROL_PREFIX}cancel`;
@@ -74,8 +76,12 @@ function callerCwd(server: ZcodeAcpServer, params: AppControlParams): string {
   return cwd;
 }
 
-/** `offset:<n>` + `limit`, as the backend's own owner pages. `limit` arrives
- * schema-checked (1–200); a cursor is whatever the model passes back. */
+/** `limit` arrives schema-checked (1–200); a cursor is whatever the model passes back. */
+function pageSizeOf(input: Record<string, unknown>): number {
+  return Math.min((input["limit"] as number | undefined) ?? DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE);
+}
+
+/** `offset:<n>` + `limit`, as the backend's own owner pages. */
 function pageOf(input: Record<string, unknown>): { offset: number; limit: number } {
   const cursor = input["cursor"];
   if (cursor !== undefined && !(typeof cursor === "string" && PAGE_CURSOR_RE.test(cursor))) {
@@ -83,7 +89,7 @@ function pageOf(input: Record<string, unknown>): { offset: number; limit: number
   }
   return {
     offset: typeof cursor === "string" ? Number(cursor.slice(PAGE_CURSOR_PREFIX.length)) : 0,
-    limit: Math.min((input["limit"] as number | undefined) ?? DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE),
+    limit: pageSizeOf(input),
   };
 }
 
@@ -144,12 +150,14 @@ async function onListSessions(
   if (input["project"] !== undefined) {
     throw refuse("invalid_input", "zcode-acp has no project index — list without a project filter");
   }
-  if (input["archived"] === "only") {
+  // The ACP listing hides archived sessions, so only the default `exclude` holds.
+  if (input["archived"] !== undefined && input["archived"] !== "exclude") {
     throw refuse("unavailable", "zcode-acp does not index archived sessions");
   }
   const page = pageOf(input);
   const query = typeof input["query"] === "string" ? input["query"].trim().toLowerCase() : "";
-  const { sessions } = await listSessions(server, { cwd });
+  // Unbounded: the backend otherwise answers just its most recent 50 sessions.
+  const { sessions } = await listSessions(server, { cwd }, Number.MAX_SAFE_INTEGER);
   const matched = query
     ? sessions.filter((session) => (session.title ?? "").toLowerCase().includes(query))
     : sessions;
@@ -183,7 +191,8 @@ function sessionTargetOf(input: Record<string, unknown>): string {
   throw refuse("invalid_input", "Provide exactly one of session or sessionId");
 }
 
-/** One history entry, the way the desktop host projects it: text parts only. */
+/** One history entry, the way the desktop host projects it: text parts only,
+ * one per line. */
 function messageEntry(message: ZcodeMessage) {
   const id = String(message.info.messageId ?? message.info.id);
   return {
@@ -192,7 +201,7 @@ function messageEntry(message: ZcodeMessage) {
     text: message.parts
       .filter((part): part is { type: "text"; text: string } => part.type === "text")
       .map((part) => part.text)
-      .join(" "),
+      .join("\n"),
   };
 }
 
@@ -204,7 +213,11 @@ async function onReadSession(
   const cwd = callerCwd(server, params);
   const input = isRecord(params["input"]) ? params["input"] : {};
   const sessionId = sessionTargetOf(input);
-  // The listing is the existence oracle: it never answers a deleted session.
+  const noSession = () =>
+    refuse("invalid_input", `No session ${sessionId}: deleted, or never created in this ZCode`);
+  // The backend's listing leaves out what it deleted itself; the App's
+  // tombstone covers a session the App deleted while the backend holds it.
+  if (await isTaskDeleted(sessionId)) throw noSession();
   const listed = await backendRequest<ZcodeListResult>(
     server,
     backend,
@@ -213,15 +226,12 @@ async function onReadSession(
     SESSION_LIST_TIMEOUT_MS,
   );
   const found = listed.sessions?.find((session) => session.sessionId === sessionId);
-  if (!found)
-    throw refuse(
-      "invalid_input",
-      `No session ${sessionId}: deleted, or never created in this ZCode`,
-    );
+  if (!found) throw noSession();
+  const renamed = await readTaskTitle(sessionId);
   const summary = summaryOf(server, {
     sessionId,
     workspacePath: found.workspace?.workspacePath || cwd,
-    title: found.title ?? "",
+    title: renamed?.overridden ? (renamed.title ?? "") : (found.title ?? ""),
     updatedAt: toIso(found.updatedAt),
   });
   if (input["view"] === "summary") return { ok: true, result: { view: "summary", summary } };
@@ -231,13 +241,7 @@ async function onReadSession(
   // target's runtime be resident. One extra message tells whether a page
   // continues; the cursor is the last id handed out.
   const cursor = input["cursor"];
-  if (cursor !== undefined && typeof cursor !== "string") {
-    throw refuse("invalid_input", "Invalid page cursor");
-  }
-  const limit = Math.min(
-    (input["limit"] as number | undefined) ?? DEFAULT_PAGE_SIZE,
-    MAX_PAGE_SIZE,
-  );
+  const limit = pageSizeOf(input);
   const page = await backendRequest<{ messages?: ZcodeMessage[] }>(
     server,
     backend,
@@ -278,8 +282,8 @@ const READ_METHODS: Record<
 
 /**
  * Answer one `appControl/*` request where it arrived (the session tool is
- * blocked on this reply). Never throws: whatever happens, the backend gets
- * exactly one reply.
+ * blocked on this reply). A method it does not serve, a handler that throws,
+ * a failed backend call — the backend still gets exactly one reply.
  */
 export async function answerAppControl(
   server: ZcodeAcpServer,
