@@ -56,7 +56,7 @@ import {
   loadMcpServers,
   type McpServerHealth,
 } from "../config/mcp-discovery.js";
-import { type CompactOutcome, judgeCompaction } from "../config/auto-compact.js";
+import { type CompactOutcome, judgeCompaction, verdictMarker } from "../config/auto-compact.js";
 import { loadPluginCommands } from "../config/plugin-commands.js";
 import { loadSkillCommands } from "../config/skill-discovery.js";
 import { goalModeIsBackend } from "../config/settings.js";
@@ -68,7 +68,7 @@ import { fetchMcpHealth } from "../settings/mcp-status.js";
 import { CONFIG_DISPATCH, SLASH_COMMANDS, warn } from "../utils.js";
 import type { ZcodeResponse } from "../backend/types.js";
 import type { ZcodeAcpServer } from "../server.js";
-import { sendTextChunk } from "./io.js";
+import { sendTextChunk, type CompactionMarker } from "./io.js";
 import { compact, fork, goal } from "./extensions.js";
 import { renameSessionCore } from "./session-titles.js";
 import { listSessions, resumeIntoSession } from "./session.js";
@@ -386,12 +386,12 @@ export async function handleSlashCommand(
   const arg = (parts[1] ?? "").trim();
   const chunkMsgId = randomUUID();
 
-  const feedback = async (msg: string): Promise<void> => {
-    await sendTextChunk(cx, acpSid, msg, chunkMsgId);
+  const feedback = async (msg: string, marker?: CompactionMarker): Promise<void> => {
+    await sendTextChunk(cx, acpSid, msg, chunkMsgId, marker);
   };
 
-  const ok = async (msg: string): Promise<acp.PromptResponse> => {
-    await feedback(msg);
+  const ok = async (msg: string, marker?: CompactionMarker): Promise<acp.PromptResponse> => {
+    await feedback(msg, marker);
     return { stopReason: "end_turn" };
   };
 
@@ -430,8 +430,9 @@ export async function handleSlashCommand(
         // internal turn runs for minutes on a long conversation and a V1
         // client has no lifecycle for it beyond the busy flag — answered only
         // at the end, the command read as "nothing happened" (the V1 desktop,
-        // 2026-12-02).
-        await feedback(messages().slashCompacting);
+        // 2026-12-02). The status and outcome lines carry the compaction
+        // marker under the same message id, for clients that draw it as a row.
+        await feedback(messages().slashCompacting, { type: "compact", status: "running", origin: "manual" });
         const result = (await compact(
           server,
           { sessionId: acpSid, instructions: arg || undefined },
@@ -440,18 +441,19 @@ export async function handleSlashCommand(
         if (result.__lockTimeout) {
           // 300s elapsed but the lock never released — the backend may still be
           // compacting; the next prompt will hit "a prompt is already running".
-          return ok(messages().slashCompactTimeout);
+          return ok(messages().slashCompactTimeout, { type: "compact", status: "timeout", origin: "manual" });
         }
         if (result.__compactFailed) {
-          return ok(messages().slashCompactFailed);
+          return ok(messages().slashCompactFailed, { type: "compact", status: "failed", origin: "manual" });
         }
         if (result.__alreadyRunning) {
-          return ok(messages().slashCompactAlreadyRunning);
+          return ok(messages().slashCompactAlreadyRunning, { type: "compact", status: "completed", origin: "manual" });
         }
         // The ack is only "accepted": report what the occupancy says happened.
         const verdict = judgeCompaction(result);
+        const marker = verdictMarker(messages(), verdict, "manual");
         if (verdict.kind === "notShrunk") {
-          return ok(messages().slashCompactNotShrunk(verdict.used.toLocaleString()));
+          return ok(messages().slashCompactNotShrunk(verdict.used.toLocaleString()), marker);
         }
         if (verdict.kind === "shrunk") {
           return ok(
@@ -459,9 +461,10 @@ export async function handleSlashCommand(
               verdict.before.toLocaleString(),
               verdict.after.toLocaleString(),
             ),
+            marker,
           );
         }
-        return ok(messages().slashCompacted);
+        return ok(messages().slashCompacted, marker);
       }
       case "goal": {
         // Route /goal through the bridge-driven loop (ADR-0022), same as

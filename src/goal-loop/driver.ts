@@ -26,7 +26,7 @@ import {
   runOneTurn,
   withPreemptLock,
 } from "../handlers/session.js";
-import { emitSessionTurnState, sendTextChunk } from "../handlers/io.js";
+import { emitSessionTurnState, sendTextChunk, type CompactionMarker } from "../handlers/io.js";
 import { messages } from "../i18n.js";
 import { pushSettled, pushSourceLabel } from "../push/push.js";
 import { queryQuota } from "../quota/index.js";
@@ -44,6 +44,7 @@ import {
   type CompactOutcome,
   compactVerdictText,
   judgeCompaction,
+  verdictMarker,
   waitForAutoCompactIdle,
 } from "../config/auto-compact.js";
 import {
@@ -484,12 +485,14 @@ export class GoalLoopDriver {
     );
   }
 
-  private async announce(text: string): Promise<void> {
+  /** `messageId` repeats for the lines of one story (a compaction's start and outcome). */
+  private async announce(text: string, marker?: CompactionMarker, messageId?: string): Promise<void> {
     await sendTextChunk(
       this.server.clients.broadcast(),
       this.acpSid,
       text,
-      `goal-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      messageId ?? `goal-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      marker,
     ).catch(() => undefined);
   }
 
@@ -914,7 +917,12 @@ export class GoalLoopDriver {
   private async compactBoundary(threshold: number): Promise<boolean> {
     const hPath = handoffPath(this.server.projectCwd(), this.zcodeSid);
     const used = await this.contextUsed();
-    await this.announce(messages().autoCompactStart(used.toLocaleString(), "goal loop"));
+    const compactMsgId = `goal-compact-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    await this.announce(
+      messages().autoCompactStart(used.toLocaleString(), "goal loop"),
+      { type: "compact", status: "running", origin: "auto", before: used },
+      compactMsgId,
+    );
     try {
       const hRes = await this.runGoalTurn(
         handoffPrompt({ objective: this.state.objective, handoffFile: hPath }),
@@ -936,13 +944,22 @@ export class GoalLoopDriver {
       // one Read and loses nothing.
       this.state.handoffFresh = true;
       this.persist();
-      await this.announce(compactVerdictText(messages(), judgeCompaction(result), threshold));
+      const verdict = judgeCompaction(result);
+      await this.announce(
+        compactVerdictText(messages(), verdict, threshold),
+        verdictMarker(messages(), verdict, "auto", threshold),
+        compactMsgId,
+      );
       return false;
     } catch (e) {
       warn(
         `goal-loop: compaction failed (${e instanceof Error ? e.message : String(e)}) — continuing without`,
       );
-      await this.announce(messages().autoCompactFailed(e instanceof Error ? e.message : String(e)));
+      await this.announce(
+        messages().autoCompactFailed(e instanceof Error ? e.message : String(e)),
+        { type: "compact", status: "failed", origin: "auto" },
+        compactMsgId,
+      );
       return false;
     }
   }

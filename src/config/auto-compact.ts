@@ -33,7 +33,7 @@ import { messages } from "../i18n.js";
 import { pushSettled, pushSourceLabel } from "../push/push.js";
 import type { ZcodeAcpServer } from "../server.js";
 import { log, warn } from "../utils.js";
-import { sendTextChunk } from "../handlers/io.js";
+import { sendTextChunk, type CompactionMarker } from "../handlers/io.js";
 import { currentModelCached } from "./model-cache.js";
 import { modelContextWindow, parseModelValue } from "./options.js";
 import { autoCompactThreshold } from "./settings.js";
@@ -102,6 +102,40 @@ export function compactVerdictText(
       return `${m.autoCompactNotShrunk(fmt(verdict.used))}\n${m.autoCompactAboveThreshold(fmt(threshold))}`;
     default:
       return m.autoCompactDone;
+  }
+}
+
+/**
+ * The timeline marker for a compaction's verdict (see CompactionMarker). With
+ * a threshold it carries the raise-the-threshold hint as the note, as the
+ * verdict line does; a manual /compact's lines have no such hint to mirror.
+ */
+export function verdictMarker(
+  m: ReturnType<typeof messages>,
+  verdict: CompactVerdict,
+  origin: CompactionMarker["origin"],
+  threshold?: number,
+): CompactionMarker {
+  const above = (used: number): string | undefined =>
+    threshold !== undefined && used >= threshold
+      ? m.autoCompactAboveThreshold(threshold.toLocaleString())
+      : undefined;
+  const base = { type: "compact" as const, origin };
+  switch (verdict.kind) {
+    case "timeout":
+      return { ...base, status: "timeout" };
+    case "failed":
+      return { ...base, status: "failed" };
+    case "shrunk": {
+      const note = above(verdict.after);
+      return { ...base, status: "completed", before: verdict.before, after: verdict.after, ...(note ? { note } : {}) };
+    }
+    case "notShrunk": {
+      const note = above(verdict.used);
+      return { ...base, status: "noop", after: verdict.used, ...(note ? { note } : {}) };
+    }
+    default:
+      return { ...base, status: "completed" };
   }
 }
 
@@ -260,6 +294,7 @@ export async function maybeAutoCompact(
       acpSid,
       m.autoCompactStart(used.toLocaleString(), threshold.toLocaleString()),
       msgId,
+      { type: "compact", status: "running", origin: "auto", before: used },
     );
 
     // compact() handles: session/compact → waitForTurnIdle → emitInitialUsage
@@ -267,13 +302,14 @@ export async function maybeAutoCompact(
     const verdict = judgeCompaction(
       (await compact(server, { sessionId: acpSid }, cx, { threshold })) as CompactOutcome,
     );
+    const marker = verdictMarker(m, verdict, "auto", threshold);
     // The phone mirrors the outcome the client sees (§5.2 settled kind
     // `compact` — this is the AUTO path only; a manual /compact is
     // user-initiated and watched, so it never pushes). The arming turn's own
     // `turn` push already fired at its settle — this lands ~minutes later as
     // the "everything settled" signal.
     if (verdict.kind === "timeout") {
-      await sendTextChunk(cx, acpSid, m.autoCompactTimeout, msgId);
+      await sendTextChunk(cx, acpSid, m.autoCompactTimeout, msgId, marker);
       pushSettled(server, {
         kind: "compact",
         label: pushSourceLabel(server, acpSid),
@@ -282,7 +318,7 @@ export async function maybeAutoCompact(
     } else if (verdict.kind === "failed") {
       // The backend swallowed the failure into a state.updated notification —
       // without this check the user saw "✓ compressed" while nothing shrank.
-      await sendTextChunk(cx, acpSid, m.autoCompactFailed(m.autoCompactBackendFailed), msgId);
+      await sendTextChunk(cx, acpSid, m.autoCompactFailed(m.autoCompactBackendFailed), msgId, marker);
       pushSettled(server, {
         kind: "compact",
         label: pushSourceLabel(server, acpSid),
@@ -290,7 +326,7 @@ export async function maybeAutoCompact(
         body: m.autoCompactBackendFailed,
       });
     } else {
-      await sendTextChunk(cx, acpSid, compactVerdictText(m, verdict, threshold), msgId);
+      await sendTextChunk(cx, acpSid, compactVerdictText(m, verdict, threshold), msgId, marker);
       pushSettled(server, {
         kind: "compact",
         label: pushSourceLabel(server, acpSid),
@@ -320,6 +356,7 @@ export async function maybeAutoCompact(
       acpSid,
       messages().autoCompactFailed(e instanceof Error ? e.message : String(e)),
       msgId,
+      { type: "compact", status: "failed", origin: "auto" },
     );
     // Best-effort: never break the prompt response.
   }

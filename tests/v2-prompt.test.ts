@@ -542,6 +542,18 @@ describe("v2 session/prompt on an idle session", () => {
     expect(texts[0]).toBe(messages().slashCompacting);
     expect(texts.at(-1)).toBe(messages().slashCompactTimeout);
     expect(fake.calls.filter((method) => method === "session/compact")).toHaveLength(1);
+    // Both lines carry the compaction's timeline marker (for a client that
+    // draws it as a row), under that same message id.
+    const lines = client
+      .sessionUpdates(SESSION)
+      .filter((p) => p.update.sessionUpdate === "agent_message_chunk");
+    expect(lines[0]?.update).toMatchObject({
+      _meta: { zcode: { marker: { type: "compact", status: "running", origin: "manual" } } },
+    });
+    expect(lines.at(-1)?.update).toMatchObject({
+      messageId: (lines[0]?.update as { messageId?: string }).messageId,
+      _meta: { zcode: { marker: { type: "compact", status: "timeout", origin: "manual" } } },
+    });
   });
 
   it("surfaces a failure before the send as the request's error", async () => {

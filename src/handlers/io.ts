@@ -166,17 +166,37 @@ export function waitForReplayBatch(sessionId: string): Promise<void> {
   return replayGuards.get(sessionId)?.tail ?? Promise.resolve();
 }
 
+/**
+ * The timeline marker riding on a compaction status line (`_meta.zcode.marker`),
+ * for a client that draws a compaction the way the desktop app does — a
+ * separator row — instead of as the text. One compaction's start and outcome
+ * lines share `messageId`, so a client keys the row on it and updates in place.
+ */
+export interface CompactionMarker {
+  type: "compact";
+  status: "running" | "completed" | "noop" | "failed" | "cancelled" | "timeout";
+  /** `manual` for /compact, `auto` for the threshold and goal-loop ones. */
+  origin: "manual" | "auto";
+  /** Context occupancy before / after the compaction, in tokens, when known. */
+  before?: number;
+  after?: number;
+  /** A hint that goes with the outcome, where the status alone would lose it. */
+  note?: string;
+}
+
 /** Send an `agent_message_chunk` text notification. */
 export function sendTextChunk(
   cx: acp.AgentContext,
   sessionId: string,
   text: string,
   messageId: string,
+  marker?: CompactionMarker,
 ): Promise<void> {
   return sendSessionUpdate(cx, sessionId, {
     sessionUpdate: "agent_message_chunk",
     content: { type: "text", text },
     messageId,
+    ...(marker ? { _meta: { zcode: { marker } } } : {}),
   });
 }
 

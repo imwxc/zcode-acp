@@ -25,14 +25,17 @@ import type { ZcodeEvent } from "../src/backend/types.js";
 import { cancel, prompt } from "../src/handlers/session.js";
 import { ZcodeAcpServer } from "../src/server.js";
 
-/** cx recording turnState payloads and agent_message_chunk texts. */
+/** cx recording turnState payloads, agent_message_chunk texts and the timeline markers riding on them. */
 function collectCx(): {
   cx: acp.AgentContext;
   turnStates: Array<{ sessionId: string; running: boolean }>;
   texts: string[];
+  /** One per compaction status line: its message id and the marker under `_meta.zcode.marker`. */
+  markers: Array<{ messageId: string; marker: Record<string, unknown> }>;
 } {
   const turnStates: Array<{ sessionId: string; running: boolean }> = [];
   const texts: string[] = [];
+  const markers: Array<{ messageId: string; marker: Record<string, unknown> }> = [];
   const cx = {
     notify: async (method: string, params: Record<string, unknown>) => {
       if (method === "$/zcode/turnState") {
@@ -40,15 +43,22 @@ function collectCx(): {
       } else if (method === "session/update") {
         const u = (
           params as {
-            update?: { sessionUpdate?: string; content?: { text?: string } };
+            update?: {
+              sessionUpdate?: string;
+              content?: { text?: string };
+              messageId?: string;
+              _meta?: { zcode?: { marker?: Record<string, unknown> } };
+            };
           }
         ).update;
         if (u?.sessionUpdate === "agent_message_chunk") texts.push(u.content?.text ?? "");
+        const marker = u?._meta?.zcode?.marker;
+        if (marker) markers.push({ messageId: u.messageId ?? "", marker });
       }
     },
     request: async () => ({}),
   } as unknown as acp.AgentContext;
-  return { cx, turnStates, texts };
+  return { cx, turnStates, texts, markers };
 }
 
 /**
@@ -412,7 +422,7 @@ describe("detached auto-compact", () => {
 
   it("the context a stop left behind is compacted when the NEXT turn runs to its end", async () => {
     const { backend, counts, releaseGoal, completeTurn } = makeBackend({ holdTurns: true });
-    const { cx, texts } = collectCx();
+    const { cx, texts, markers } = collectCx();
     const server = setup(backend, cx);
 
     // Turn 1 is stopped by the user: nothing is armed (the test above).
@@ -432,6 +442,10 @@ describe("detached auto-compact", () => {
     // Its end arms the compaction the stop deferred — once.
     await vi.waitFor(() => expect(counts.get("session/compact")).toBe(1), { timeout: 10_000 });
     expect(texts.some((t) => t.includes("🔄 auto-compact"))).toBe(true);
+    // The status line carries the timeline marker for clients that draw the
+    // compaction as a row; a client keys that row on the line's message id.
+    const start = markers.find((entry) => entry.marker.status === "running");
+    expect(start?.marker).toMatchObject({ type: "compact", status: "running", origin: "auto" });
 
     // Settle it so no probe loop outlives the test.
     releaseGoal();
@@ -439,5 +453,8 @@ describe("detached auto-compact", () => {
       timeout: 10_000,
     });
     expect(counts.get("session/compact")).toBe(1);
+    const outcome = markers.find((entry) => entry.marker.status !== "running");
+    expect(outcome).toBeDefined();
+    expect(outcome?.messageId).toBe(start?.messageId);
   }, 30_000);
 });
