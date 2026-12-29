@@ -491,6 +491,45 @@ describe("held prompt turn (prompt level)", () => {
     expect(f.calls.filter((m) => m === "session/subagents")).toHaveLength(2);
   }, 10_000);
 
+  /** A hold whose first roster still lists a running sub-agent; it drains by the next two. */
+  function holdWithDrainingRoster(): ReturnType<typeof fakeBackend> {
+    let polls = 0;
+    let f: ReturnType<typeof fakeBackend>;
+    f = fakeBackend({
+      onSend: () => ownTurn(f.ev),
+      subagentsResult: () => ({ running: ++polls === 1 ? [{ status: "running" }] : [] }),
+    });
+    return f;
+  }
+
+  it("the hold's roster poll says running sub-agents as a text line", async () => {
+    setHeldPromptHeartbeatMsForTests(40);
+    const server = setup(holdWithDrainingRoster().backend);
+    const { cx, updates } = recordingCx();
+
+    const result = await prompt(server, promptParams("go"), cx, 1);
+
+    expect(result.stopReason).toBe("end_turn");
+    expect(updatesContaining(updates, "[subagents] 1 running")).toBe(1);
+  }, 10_000);
+
+  it("…but not to a client that advertised subagents: it draws the roster itself", async () => {
+    setHeldPromptHeartbeatMsForTests(40);
+    const f = holdWithDrainingRoster();
+    const server = setup(f.backend);
+    const { cx, updates } = recordingCx();
+    // The registry keys a capability by the connection root a context carries.
+    (cx as { connectionContext?: object }).connectionContext = {};
+    server.clients.recordSubagentsCapability(cx, true);
+
+    const result = await prompt(server, promptParams("go"), cx, 1);
+
+    expect(result.stopReason).toBe("end_turn");
+    // The same three rosters as above were consulted; none was put into words.
+    expect(f.calls.filter((m) => m === "session/subagents")).toHaveLength(3);
+    expect(updatesContaining(updates, "[subagents]")).toBe(0);
+  }, 10_000);
+
   it("compact() keeps the running indicator while a prompt turn is registered", async () => {
     const f = fakeBackend();
     const server = setup(f.backend);

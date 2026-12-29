@@ -72,6 +72,7 @@ import { messages } from "./i18n.js";
 import { ZcodeAcpServer } from "./server.js";
 import { AGENT_INFO, SLASH_COMMANDS, log, warn } from "./utils.js";
 import { buildV2App } from "./v2/app.js";
+import { childTranscriptV1 } from "./v2/background.js";
 import { armQuotaResumeWatchdog, hasQuotaResumePendingForCwd } from "./workflow/quota-resume.js";
 
 /**
@@ -324,6 +325,15 @@ export function buildV1App(
       )
       .onRequest("session/context_usage", extParams, (ctx) =>
         sessionContextUsage(server, ctx.params.sessionId),
+      )
+      // A subagent child's conversation for a V1 `subagents` client (non-standard):
+      // what a mirror holds or a read finds, as the updates it would have streamed.
+      .onRequest(
+        "session/subagent_transcript",
+        z.object({ sessionId: z.string(), childSessionId: z.string() }).passthrough(),
+        async (ctx) => ({
+          updates: await childTranscriptV1(server, ctx.params.sessionId, ctx.params.childSessionId),
+        }),
       )
       .onRequest("session/prompt", (ctx) => {
         // Mirror the user's message to every other client before the turn

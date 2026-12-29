@@ -5078,6 +5078,9 @@ export async function runEventTurn(
     if (subagentEndedBaseline === null) subagentEndedBaseline = endedTotal;
     if (running.length > 0) {
       const count = (status: string) => running.filter((a) => a.status === status).length;
+      // A client that takes `subagent_update` draws the roster itself; the
+      // line would say it a second time, as text.
+      if (server.clients.advertisesSubagents(cx)) return running.length;
       const line = messages().subagentStatusLine(
         count("running"),
         count("waiting"),

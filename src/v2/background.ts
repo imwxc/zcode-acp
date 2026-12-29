@@ -25,7 +25,12 @@ import type { ClientLike } from "../remote/broadcast.js";
 import type { ClientHandle } from "../remote/client-handle.js";
 import type { ZcodeAcpServer } from "../server.js";
 import { log, warn } from "../utils.js";
-import { type ChildMirror, startChildMirror } from "./child-mirror.js";
+import {
+  type ChildMirror,
+  startChildMirror,
+  startSilentChildMirror,
+  transcriptOf,
+} from "./child-mirror.js";
 import type { WireUpdate } from "./project.js";
 import { type BackgroundWorkItem, emitV2, emitV2State } from "./state.js";
 
@@ -110,6 +115,42 @@ const OUTPUT_TAIL_CHARS = 8192;
 
 export function backgroundTasksOf(zcodeSid: string): BackgroundTask[] {
   return [...(tasks.get(zcodeSid)?.values() ?? [])].filter((t) => !t.done);
+}
+
+/**
+ * Mirrors started for a read alone, per backend session and child. Kept for
+ * the session's life: a topic is subscribed once per backend, so a mirror
+ * started later for the same child would never see a snapshot.
+ */
+const readMirrors = new Map<string, Map<string, ChildMirror>>();
+
+/**
+ * A child's conversation so far, as the V1 updates a `subagents` client would
+ * have received live: from the mirror of the task this session tracks, or from
+ * one started for the read (a subagent that ran in the foreground, or is over).
+ */
+export async function childTranscriptV1(
+  server: ZcodeAcpServer,
+  parentAcpSid: string,
+  childSessionId: string,
+): Promise<unknown[]> {
+  const zcodeSid = server.resolveSid(parentAcpSid) ?? parentAcpSid;
+  const tracked = [...(tasks.get(zcodeSid)?.values() ?? [])].find(
+    (task) => task.kind === "subagent" && task.childSessionId === childSessionId,
+  );
+  // The start is awaited too: a read that lands before it leaves no mirror yet.
+  if (tracked?.mirrorStart) return transcriptOf(await tracked.mirrorStart);
+  let byChild = readMirrors.get(zcodeSid);
+  if (!byChild) {
+    byChild = new Map();
+    readMirrors.set(zcodeSid, byChild);
+  }
+  let mirror = byChild.get(childSessionId);
+  if (!mirror) {
+    mirror = await startSilentChildMirror(server, parentAcpSid, childSessionId);
+    byChild.set(childSessionId, mirror);
+  }
+  return transcriptOf(mirror);
 }
 
 /** The `background` list of a session (V2 `BackgroundWork`). */
@@ -777,6 +818,8 @@ export function forgetBackground(zcodeSid: string): void {
     task.mirror?.stop();
     task.tail = undefined;
   }
+  for (const mirror of readMirrors.get(zcodeSid)?.values() ?? []) mirror.stop();
+  readMirrors.delete(zcodeSid);
   tasks.delete(zcodeSid);
 }
 
@@ -789,6 +832,10 @@ export function resetBackgroundForTests(): void {
       task.tail = undefined;
     }
   }
+  for (const byChild of readMirrors.values()) {
+    for (const mirror of byChild.values()) mirror.stop();
+  }
+  readMirrors.clear();
   tasks.clear();
   stopOutputPoll();
 }

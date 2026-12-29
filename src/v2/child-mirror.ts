@@ -192,6 +192,8 @@ export class ChildMirror {
   private stopped = false;
   /** The child's phase, mirrored into the parent's `subagent_update.state`. */
   state: "idle" | "running" = "running";
+  /** Resolves once the child's snapshot is in — what a one-off read waits for. */
+  readonly snapshotTaken: Promise<void>;
 
   constructor(
     private readonly server: ZcodeAcpServer,
@@ -199,7 +201,13 @@ export class ChildMirror {
     readonly parentAcpSid: string,
     readonly childSessionId: string,
     private readonly emitState: (state: "idle" | "running") => void,
-  ) {}
+  ) {
+    this.snapshotTaken = new Promise((resolve) => {
+      this.noteSnapshot = resolve;
+    });
+  }
+
+  private noteSnapshot!: () => void;
 
   async start(): Promise<void> {
     this.unsubscribe = onV4Frames(this.childSessionId, (frame) => this.onFrame(frame));
@@ -313,6 +321,7 @@ export class ChildMirror {
       if (t) void this.send(this.wholeUpdate(t));
     }
     this.notePhase(phase);
+    this.noteSnapshot();
   }
 
   private track(row: Row, streamed: boolean, complete: boolean): RowTrack {
@@ -512,4 +521,36 @@ export async function startChildMirror(
   const mirror = new ChildMirror(server, parentAcpSid, childSessionId, emitState);
   await mirror.start().catch((e) => warn(`child mirror start failed: ${String(e)}`));
   return mirror;
+}
+
+/** How long a read waits for a child's snapshot before answering with what arrived. */
+const SNAPSHOT_WAIT_MS = 8_000;
+
+/**
+ * A mirror for a child nobody follows: started for a read and silent to every
+ * client (`release`), yet kept following the topic — a child's topic is
+ * subscribed once, so a later mirror of the same child would never see a snapshot.
+ */
+export async function startSilentChildMirror(
+  server: ZcodeAcpServer,
+  parentAcpSid: string,
+  childSessionId: string,
+): Promise<ChildMirror> {
+  const mirror = new ChildMirror(server, parentAcpSid, childSessionId, () => undefined);
+  mirror.release();
+  await mirror.start().catch((e) => warn(`child transcript mirror start failed: ${String(e)}`));
+  return mirror;
+}
+
+/** The mirror's rows as the V1 updates a `subagents` client would have received live. */
+export async function transcriptOf(mirror: ChildMirror): Promise<acp.SessionUpdate[]> {
+  await new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, SNAPSHOT_WAIT_MS);
+    timer.unref?.();
+    void mirror.snapshotTaken.then(() => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+  return mirror.replayRowsV1();
 }
