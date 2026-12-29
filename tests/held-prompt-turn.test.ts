@@ -502,32 +502,48 @@ describe("held prompt turn (prompt level)", () => {
     return f;
   }
 
+  /** A registered V1 connection with its own root; `subagents`: it advertised that capability. */
+  function registeredClient(server: ZcodeAcpServer, subagents = false): { updates: unknown[][] } {
+    const updates: unknown[][] = [];
+    const cx = {
+      connectionContext: {},
+      notify: (method: string, params?: unknown) => {
+        if (method === "session/update") updates.push(params);
+        return Promise.resolve();
+      },
+      request: () => Promise.resolve({}),
+    };
+    server.clients.add(cx);
+    if (subagents) server.clients.recordSubagentsCapability(cx, true);
+    return { updates };
+  }
+
   it("the hold's roster poll says running sub-agents as a text line", async () => {
     setHeldPromptHeartbeatMsForTests(40);
     const server = setup(holdWithDrainingRoster().backend);
-    const { cx, updates } = recordingCx();
+    const plain = registeredClient(server);
 
-    const result = await prompt(server, promptParams("go"), cx, 1);
+    // The way index.ts drives a prompt: the fan-out is the cx.
+    const result = await prompt(server, promptParams("go"), server.clients.broadcast(), 1);
 
     expect(result.stopReason).toBe("end_turn");
-    expect(updatesContaining(updates, "[subagents] 1 running")).toBe(1);
+    expect(updatesContaining(plain.updates, "[subagents] 1 running")).toBe(1);
   }, 10_000);
 
-  it("…but not to a client that advertised subagents: it draws the roster itself", async () => {
+  it("…to every connection but the one that advertised subagents: it draws the roster itself", async () => {
     setHeldPromptHeartbeatMsForTests(40);
     const f = holdWithDrainingRoster();
     const server = setup(f.backend);
-    const { cx, updates } = recordingCx();
-    // The registry keys a capability by the connection root a context carries.
-    (cx as { connectionContext?: object }).connectionContext = {};
-    server.clients.recordSubagentsCapability(cx, true);
+    const plain = registeredClient(server);
+    const drawing = registeredClient(server, true);
 
-    const result = await prompt(server, promptParams("go"), cx, 1);
+    const result = await prompt(server, promptParams("go"), server.clients.broadcast(), 1);
 
     expect(result.stopReason).toBe("end_turn");
-    // The same three rosters as above were consulted; none was put into words.
+    // The same three rosters as above were consulted; the line reached the plain connection alone.
     expect(f.calls.filter((m) => m === "session/subagents")).toHaveLength(3);
-    expect(updatesContaining(updates, "[subagents]")).toBe(0);
+    expect(updatesContaining(plain.updates, "[subagents] 1 running")).toBe(1);
+    expect(updatesContaining(drawing.updates, "[subagents]")).toBe(0);
   }, 10_000);
 
   it("compact() keeps the running indicator while a prompt turn is registered", async () => {

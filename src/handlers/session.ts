@@ -105,6 +105,7 @@ import {
   emitSessionTurnState,
   sendAvailableCommandsDeferred,
   sendSessionUpdate,
+  sendSessionUpdatePerClient,
   sendTextChunk,
   withReplayBatch,
 } from "./io.js";
@@ -4914,6 +4915,28 @@ export function setTurnRateIntervalMsForTests(ms: number | null): void {
  * handling (requestPermission / ExitPlanMode / AskUserQuestion) lands in
  * Commit 6 — for now they're polled to keep the inbox clear.
  */
+/**
+ * A sub-agent roster line as one text update, skipping the connections that
+ * draw the roster themselves: a V1 client that advertised `subagents` gets it
+ * as `subagent_update` and would read the same news twice, as text.
+ */
+function sendRosterLine(
+  server: ZcodeAcpServer,
+  cx: acp.AgentContext,
+  acpSid: string,
+  text: string,
+): Promise<void> {
+  return sendSessionUpdatePerClient(server, cx, acpSid, (client) =>
+    server.clients.advertisesSubagents(client)
+      ? null
+      : {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text },
+          messageId: randomUUID(),
+        },
+  );
+}
+
 export async function runEventTurn(
   server: ZcodeAcpServer,
   listener: EventStreamListener,
@@ -5078,9 +5101,6 @@ export async function runEventTurn(
     if (subagentEndedBaseline === null) subagentEndedBaseline = endedTotal;
     if (running.length > 0) {
       const count = (status: string) => running.filter((a) => a.status === status).length;
-      // A client that takes `subagent_update` draws the roster itself; the
-      // line would say it a second time, as text.
-      if (server.clients.advertisesSubagents(cx)) return running.length;
       const line = messages().subagentStatusLine(
         count("running"),
         count("waiting"),
@@ -5089,7 +5109,7 @@ export async function runEventTurn(
       if (line !== lastSubagentLine) {
         lastSubagentLine = line;
         try {
-          await sendTextChunk(cx, acpSid, line, randomUUID());
+          await sendRosterLine(server, cx, acpSid, line);
         } catch (e) {
           // Best-effort like forwardAuthoritativeProgress: a rejecting cx
           // (dead connection) must never kill the turn loop over a status
@@ -5111,11 +5131,11 @@ export async function runEventTurn(
         const failed = endedDuringTurn.filter((item) => item.status === "failed").length;
         const cancelled = endedDuringTurn.filter((item) => item.status === "cancelled").length;
         try {
-          await sendTextChunk(
+          await sendRosterLine(
+            server,
             cx,
             acpSid,
             messages().subagentEndedLine(endedTotal - subagentEndedBaseline, failed, cancelled),
-            randomUUID(),
           );
         } catch (e) {
           warn(`subagent ended line failed: ${e instanceof Error ? e.message : String(e)}`);
