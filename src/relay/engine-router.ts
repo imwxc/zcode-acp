@@ -139,6 +139,20 @@ function paramsOf(frame: Frame): Frame {
   return params && typeof params === "object" ? (params as Frame) : {};
 }
 
+/**
+ * The engines a `session/list` asks the rows of, by kind, under
+ * `params._meta.zcode.engines`; undefined = every engine, the list's own answer.
+ * A client that shows one engine's threads and filters the rest out anyway names
+ * that engine, and its list neither starts nor waits for the others.
+ */
+function listEnginesOf(frame: RpcRequest): string[] | undefined {
+  const meta = paramsOf(frame)["_meta"];
+  const zcode = meta && typeof meta === "object" ? (meta as Frame)["zcode"] : undefined;
+  const engines = zcode && typeof zcode === "object" ? (zcode as Frame)["engines"] : undefined;
+  if (!Array.isArray(engines)) return undefined;
+  return engines.filter((kind): kind is string => typeof kind === "string");
+}
+
 function sessionIdOf(frame: Frame): string | undefined {
   const sessionId = paramsOf(frame)["sessionId"];
   return typeof sessionId === "string" ? sessionId : undefined;
@@ -798,9 +812,10 @@ export class EngineRouter {
     const cursor = paramsOf(frame)["cursor"];
     // Only a connection that may switch engines sees the other engines' rows,
     // and only the first page is widened: a later page would repeat them.
-    if (this.commandsAllowed && (cursor === undefined || cursor === null || cursor === "")) {
+    const others = this.commandsAllowed ? this.otherEnginesFor(frame) : [];
+    if ((cursor === undefined || cursor === null || cursor === "") && others.length > 0) {
       const id = frame.id;
-      const held = { rows: this.listOtherEngines(paramsOf(frame)) };
+      const held = { rows: this.listOtherEngines(paramsOf(frame), others) };
       this.heldLists.set(id, held);
       // An answer that never comes (the request was dropped) must not hold the entry forever.
       void held.rows.finally(() => {
@@ -813,23 +828,27 @@ export class EngineRouter {
     return this.forward(frame);
   }
 
-  /** Rows of every other engine, each answer bounded by the list budget; a failing engine costs nothing but its own rows. */
-  private async listOtherEngines(params: Frame): Promise<Frame[]> {
+  /** The other engines a list asks the rows of (see listEnginesOf): all of them, or the ones it names. */
+  private otherEnginesFor(frame: RpcRequest): string[] {
+    const others = this.registry().kinds().filter((kind) => kind !== ZCODE_KIND);
+    const wanted = listEnginesOf(frame);
+    return wanted ? others.filter((kind) => wanted.includes(kind)) : others;
+  }
+
+  /** Rows of the given engines, each answer bounded by the list budget; a failing engine costs nothing but its own rows. */
+  private async listOtherEngines(params: Frame, kinds: string[]): Promise<Frame[]> {
     const cwd =
       typeof params["cwd"] === "string" && params["cwd"] ? params["cwd"] : this.options.hooks.cwd();
     const archived = params["archived"];
     const deadline = this.now() + this.listBudgetMs;
     const groups = await Promise.all(
-      this.registry()
-        .kinds()
-        .filter((kind) => kind !== ZCODE_KIND)
-        .map((kind) =>
-          withinBudget(
-            this.listFromEngine(this.registry().get(kind)!, cwd, archived),
-            deadline,
-            this.now,
-          ),
+      kinds.map((kind) =>
+        withinBudget(
+          this.listFromEngine(this.registry().get(kind)!, cwd, archived),
+          deadline,
+          this.now,
         ),
+      ),
     );
     return groups.flat();
   }
