@@ -391,6 +391,27 @@ describe("held prompt turn (prompt level)", () => {
     expect(updatesContaining(updates, "follow-up reply")).toBe(0);
   }, 10_000);
 
+  it("a degraded turn failure still ends end_turn but marks the response _meta.zcode.failed for a queue client", async () => {
+    // 终端失败（非瞬态）：回合以 end_turn 降级收尾，但要在应答里带上 _meta 标记——
+    // 面板的排队靠它暂停队列，而不是把下一条发进一个正在失败的会话。
+    const f = fakeBackend({
+      onSend: () => [
+        f.ev("turn.started", "OURS"),
+        f.ev("turn.failed", "OURS", {
+          resultType: "error",
+          error: { code: "model_not_found", message: "model gone" },
+        }),
+      ],
+    });
+    const server = setup(f.backend);
+    const { cx } = recordingCx();
+
+    const result = await prompt(server, promptParams("go"), cx, 1);
+
+    expect(result.stopReason).toBe("end_turn");
+    expect(result._meta).toEqual({ zcode: { failed: "failed" } });
+  }, 10_000);
+
   it("adopted turn fails → one notice + end_turn, and session/send is NOT called again", async () => {
     const f = fakeBackend({ onSend: () => ownTurn(f.ev) });
     const server = setup(f.backend);

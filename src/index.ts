@@ -73,6 +73,7 @@ import { ZcodeAcpServer } from "./server.js";
 import { AGENT_INFO, SLASH_COMMANDS, log, warn } from "./utils.js";
 import { buildV2App } from "./v2/app.js";
 import { childTranscriptV1 } from "./v2/background.js";
+import { composerCatalog } from "./handlers/composer-catalog.js";
 import { armQuotaResumeWatchdog, hasQuotaResumePendingForCwd } from "./workflow/quota-resume.js";
 
 /**
@@ -334,6 +335,11 @@ export function buildV1App(
         async (ctx) => ({
           updates: await childTranscriptV1(server, ctx.params.sessionId, ctx.params.childSessionId),
         }),
+      )
+      // What a client's `/` and `@` menus offer (non-standard): skills, plugins and agents from the
+      // backend's own catalogs.
+      .onRequest("session/composer_catalog", extParams, (ctx) =>
+        composerCatalog(server, ctx.params.sessionId),
       )
       .onRequest("session/prompt", (ctx) => {
         // Mirror the user's message to every other client before the turn

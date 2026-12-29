@@ -3090,7 +3090,7 @@ export async function runOneTurn(
               )
             ) {
               noteV2Degraded(server, acpSid, detail, contentBlocked ? "contentBlocked" : "failed");
-              return degradedEndTurn(detail);
+              return degradedEndTurn(detail, contentBlocked ? "contentBlocked" : "failed");
             }
             throw turnFailureRequestError(e);
           }
@@ -3790,10 +3790,21 @@ function turnFailureRequestError(error: TurnFailedError): RequestError {
 const DEGRADED_AFTER_FAILURE: unique symbol = Symbol("zcodeDegradedAfterFailure");
 type DegradedPromptResponse = acp.PromptResponse & { [DEGRADED_AFTER_FAILURE]?: string };
 
-function degradedEndTurn(detail: string): acp.PromptResponse {
-  return Object.defineProperty({ stopReason: "end_turn" }, DEGRADED_AFTER_FAILURE, {
-    value: detail,
-  }) as acp.PromptResponse;
+/**
+ * A turn that ended by degrading after a failure reports `end_turn` so the
+ * session stays usable, but tells the client what happened under
+ * `_meta.zcode.failed` — a queue client (the VSCode panel) pauses its queued
+ * prompts instead of sending the next one into a failing session.
+ */
+function degradedEndTurn(
+  detail: string,
+  failed: "failed" | "contentBlocked" = "failed",
+): acp.PromptResponse {
+  return Object.defineProperty(
+    { stopReason: "end_turn", _meta: { zcode: { failed } } },
+    DEGRADED_AFTER_FAILURE,
+    { value: detail },
+  ) as acp.PromptResponse;
 }
 
 /**
